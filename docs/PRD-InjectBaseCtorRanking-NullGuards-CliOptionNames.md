@@ -1,10 +1,11 @@
-# PRD: `[Inject]` base-constructor ranking (#222), opt-in null guards (#221), CLI option names (#220)
+# PRD: `[Inject]` base-constructor ranking (#222), null guards (#221), CLI option names (#220)
 
 > Issues: [#222](https://github.com/MintPlayer/MintPlayer.Dotnet.Tools/issues/222) ·
 > [#221](https://github.com/MintPlayer/MintPlayer.Dotnet.Tools/issues/221) ·
 > [#220](https://github.com/MintPlayer/MintPlayer.Dotnet.Tools/issues/220) · Branch `fix/222-inject-obsolete-base-ctor` ·
-> One pull request. Investigated 2026-12-07 (three read-only investigations, findings checked against the code;
-> see "Findings"). Decisions marked **proposed** still need the owner's confirmation (see "Open decisions").
+> One pull request. Target: **MintPlayer.SourceGenerators 14.0.0** (manual tag), **MintPlayer.CliGenerator 13.1.2**
+> (engine). Investigated 2026-12-07 (three read-only investigations plus two Roslyn probes, every claim checked against
+> the code). Decisions locked in a design grill the same day (see "Decisions").
 
 ## Overview
 
@@ -12,20 +13,21 @@ Three generator issues, one pull request:
 
 1. **#222.** When `[Inject]` forwards a base constructor, it takes the longest non-private one, even when that one is
    `[Obsolete]`. For `AuthenticationHandler<TOptions>`, the longest constructor takes an `ISystemClock` and is obsolete,
-   so the generated constructor raises CS0618. The fix ranks the constructors (current, then obsolete-warning, then
-   obsolete-error, longest first within each rank) and never removes one. The same selection also accepts constructors
-   the derived class cannot call (`internal` in another assembly), which this PR fixes too.
-2. **#221.** `[Inject(ThrowIfNull = true)]` makes the generated constructor throw `ArgumentNullException` for a null
-   dependency, like a hand-written `?? throw new ArgumentNullException(nameof(x))`.
+   so the generated constructor raises CS0618. The fix ranks constructors and never removes a callable one. The ranking
+   also honours `[ActivatorUtilitiesConstructor]`. Constructors the derived class cannot call (`internal` in another
+   assembly) are dropped, which fixes a CS0122 found along the way.
+2. **#221.** The generated constructor throws `ArgumentNullException` for a null dependency **whenever the `[Inject]` or
+   `[Options]` member is a non-nullable reference type** (`NotAnnotated`). The member's nullable annotation is the whole
+   specification: there is no new attribute property, and it is always on.
 3. **#220.** CliGenerator strips the dashes from the option name (`new Option<string>("entity", ["--entity"])`).
    System.CommandLine 2.0 matches an option's name as a token too, so a positional value `entity` is parsed as
    `--entity`. Keep the dashes.
 
 Triage of the other open issues:
 
-- **#176 needs no code.** It was fixed in 13.0.0. CONFIG005 is reported at `InjectSourceGenerator.cs:688`, OPTIONS004 at
-  `:345`, OPTIONS002 was removed, and `SourceGenerators/CHANGELOG.md` records all three (13.0.0, lines 113-116 and 200).
-  Close the issue with a pointer to 13.0.0.
+- **#176 needs no code.** It was fixed in 12.2.0 (#195). CONFIG005 is reported at `InjectSourceGenerator.cs:688`,
+  OPTIONS004 at `:345`, OPTIONS002 was removed, and the 12.2.0 entry of `SourceGenerators/CHANGELOG.md` records all
+  three. Closed with a pointer to 12.2.0.
 - **#152** is an MSB3243 support question on Attributes 10.17.0 that could not be reproduced. Not in scope.
 
 ## Findings
@@ -49,10 +51,10 @@ return generatesConstructor ? GetBaseParameters(baseType.BaseType, depth + 1, ct
   `AuthenticationHandler(IOptionsMonitor<T>, ILoggerFactory, UrlEncoder)` (checked in
   `packs/Microsoft.AspNetCore.App.Ref/11.0.0/ref/net11.0/Microsoft.AspNetCore.Authentication.xml`). The 4-parameter
   one wins. Nothing in `InjectSourceGenerator.Producer.cs` suppresses CS0618/CS0619.
-- **F2: the issue's proposed code is right, including its two details.**
+- **F2: the issue's two details are right.**
   - Today a parameterless constructor is filtered out, so `constructor` is null and the fallback runs. If a
-    parameterless *winner* takes the same fallback, the behaviour is identical for every base that has no obsolete
-    constructor.
+    parameterless *winner* takes the same fallback, the behaviour is identical for every base without obsolete or
+    marked constructors.
   - The fallback must stay conditional on `generatesConstructor`: recurse for a source base that will get a forwarding
     constructor, `[]` for anything else.
 - **F3: a source base with an explicit `public Middle() {}` is safe.** One investigation claimed the recursion then
@@ -60,27 +62,53 @@ return generatesConstructor ? GetBaseParameters(baseType.BaseType, depth + 1, ct
   partial class whose base has dependencies gets a forwarding constructor next to its hand-written `Middle()`. It is
   suppressed only when a hand-written constructor has the same signature (`HasMatchingConstructor`, l.168), and in that
   case `GetBaseParameters` picks that hand-written constructor by length. Pinned by a regression test (T6), not RED.
-- **F4: accessibility is not checked (new; to confirm by spike S3).** The filter excludes only `private`. An `internal`
-  or `private protected` constructor of a base in a referenced assembly wins when it is the longest, and `base(...)`
-  then fails with CS0122. Nothing in the Inject generator calls `IsSymbolAccessibleWithin` or `GivesAccessTo`. Both
-  APIs exist in Roslyn 4.0.0 (checked in the package's XML docs), the oldest Roslyn the package targets.
-- **F5: ties.** `OrderByDescending` is stable, so between two equally long constructors the declaration order
+- **F4: accessibility is not checked (to confirm by spike S3).** The filter excludes only `private`. An `internal` or
+  `private protected` constructor of a base in a referenced assembly wins when it is the longest, and `base(...)` then
+  fails with CS0122. `IAssemblySymbol.GivesAccessTo` and `Compilation.IsSymbolAccessibleWithin` both exist in Roslyn
+  4.0.0 (checked in the package's XML docs), the oldest Roslyn the package targets.
+- **F5: ties.** `OrderByDescending` is stable, so between two equally ranked constructors the declaration order
   (metadata-table order for a compiled base) decides. That is deterministic, and it stays.
 - **F6: the harness.** A compiled base is a fixture class in `MintPlayer.SourceGenerators.Tests` passed as
   `referenceTypes: [typeof(X)]` (`InjectBaseMergeTests.cs:22`, fixtures in `InjectBaseMergeFixtures.cs`). `GeneratorResult`
   (`TestHarness/Results.cs:62`) exposes `Errors` only, so a "no CS0618" assertion reads
   `run.UpdatedCompilation.GetDiagnostics()`. The tests project has no ASP.NET Core `FrameworkReference`, so the
-  `AuthenticationHandler` shape is modelled with fixture types. A derived class that is itself `[Obsolete]` hides
-  CS0618, so the test classes must not be.
+  `AuthenticationHandler` shape is modelled with fixture types. It does reference
+  Microsoft.Extensions.DependencyInjection.Abstractions 11.0.0, so fixtures can use `[ActivatorUtilitiesConstructor]`.
+  A derived class that is itself `[Obsolete]` hides CS0618, so the test classes must not be.
 
-### #221: the constructor body today
+### #221: the constructor body and the nullable annotation
 
 `WriteConstructor` (`InjectSourceGenerator.Producer.cs:36-78`) writes `: base(...)` (or `: this()` for a struct), then
 `[Inject]`/`[Options]` assignments, `[Config]` and `[ConnectionString]` assignments, and the `[PostConstruct]` call.
-Nothing checks for null. `InjectAttribute` has no properties. Parameters are merged one per service type in
-`ComputeParameters` (`InjectSourceGenerator.cs:438`), where "required wins" (`IsOptional &= candidate.IsOptional`, l.447).
-No package uses `CompilerVisibleProperty`, so an MSBuild switch would need new plumbing (package props, `AnalyzerInfo`,
-`Settings`, the harness stub). Every generated file is `#nullable enable`.
+Nothing checks for null. Parameters merge one per service type in `ComputeParameters` (`InjectSourceGenerator.cs:438`):
+"required wins" (`IsOptional &= candidate.IsOptional`, l.447). A member is optional (`= default`) when `IsNullable`
+(l.367-369): `Annotated`, or `Nullable<T>`.
+
+**Probe 1: what the generator sees** (Roslyn 4.14, project-wide `NullableContextOptions.Disable`):
+
+| Declaration | Context | Annotation | Compiler |
+|---|---|---|---|
+| `IDep plain;` | disabled | `None` | — |
+| `IDep? questionMark;` | disabled | `Annotated` | CS8632 warning |
+| `IDep plain;` | `#nullable enable annotations` | `NotAnnotated` | — |
+| `IDep? questionMark;` | `#nullable enable annotations` | `Annotated` | — |
+
+So a nullable-unaware project can already mark a dependency optional with `?`, which only warns (CS8632). The clean
+routes are `#nullable enable annotations` around the member or `<Nullable>annotations</Nullable>` in the csproj.
+
+**Probe 2: language versions** (errors only):
+
+| C# | `#nullable enable` | `if (dep is null) throw …` |
+|---|---|---|
+| 6 | CS8059 | CS8059 |
+| 7.0 | CS8107 | ok |
+| 7.3 | CS8370 | ok |
+| 8.0 | ok | ok |
+
+Every generated file already starts with `#nullable enable` (`Tools/Producer.cs:73`, `:96-98`; the Inject producer
+does not override it), so the output already needs C# 8. The guard needs C# 7.0 and narrows nothing. Pre-existing and
+out of scope: a .NET Framework or netstandard project on its default C# 7.3 cannot compile any generated output without
+`<LangVersion>` 8 or higher. The README says so.
 
 ### #220: CliGenerator option names
 
@@ -91,90 +119,104 @@ System.CommandLine 2.0.15. That 2.0 matches an option's name as a token is **unv
 test asserts the old name, and the `CliCommandTree` snapshot has no options. No test parses with the generated tree at
 run time yet.
 
-## Decisions
+### Release mechanics
 
-| # | Decision | Status |
-|---|---|---|
-| D1 | Base-constructor choice: drop the constructors the derived class cannot call (F4) and a record's copy constructor; rank the rest **current → `[Obsolete]` → `[Obsolete(error: true)]`**; the longest wins within a rank; a tie keeps declaration order (F5). `[Obsolete]` lowers a constructor's priority and never removes it. | proposed (#222's design + F4) |
-| D2 | Parameterless constructors stay in the ranking. A parameterless winner takes today's fallback: recurse when the base gets a generated constructor, otherwise forward nothing (`base()`). | proposed (#222) |
-| D3 | Obsolete is read from the `System.ObsoleteAttribute` symbol: error when its second constructor argument is `true`. A `DiagnosticId` changes the reported id, not the rank. | proposed |
-| D4 | When only obsolete constructors remain, the generator forwards one and the warning (or error) shows, as in hand-written code. No `#pragma` suppression, no `[Obsolete]` on the generated constructor. | proposed (#222) |
-| D5 | Accessible = `public`, `protected`, `protected internal`, or `internal`/`private protected` in an assembly that `GivesAccessTo` the compilation's assembly. Every type that calls a base constructor is in source, so the compilation's assembly is the right "within". | proposed (F4) |
-| D6 | `[Inject(ThrowIfNull = true)]`, per member, default `false`. Nothing changes for existing code, and the snapshots stay put. | **open: Q1, Q2** |
-| D7 | Guard emitted as the first statements of the body, one per guarded parameter in parameter order: `if (x is null) throw new global::System.ArgumentNullException(nameof(x));`. One form for every target framework and C# 7+, with no compilation capability check (`ArgumentNullException.ThrowIfNull` needs .NET 6). | proposed |
-| D8 | A parameter is guarded when any member assigned from it has `ThrowIfNull`, the parameter is required (not `= default`), and its type can be null (not a value type, `Nullable<T>`, or a type parameter constrained to `struct`). Parameters only forwarded to `base(...)` are not guarded: the base owns them. | proposed |
-| D9 | `ThrowIfNull` on a member that can never be guarded (value type, nullable-annotated `IDep?`) reports **INJECT009** (warning, "has no effect"). | proposed |
-| D10 | CliGenerator: the option's name is its first `--` alias **verbatim**, otherwise its first alias verbatim. The alias list passed alongside is settled by S5 (with or without the name). | proposed (#220) |
-| D11 | `[ActivatorUtilitiesConstructor]` is not honoured: it names the constructor for activation, not for `: base(...)`, MS.DI's `CallSiteFactory` ignores it, and no failing case needs it. | proposed |
+Every csproj carries `0.0.0-PLACEHOLDER`; versions come from per-package tags (`MintPlayer.SourceGenerators/v13.1.2`,
+`MintPlayer.CliGenerator/v13.1.1`). The engine (MintPlayer.Spark `docs/coverage_package_versioning_PRD.md`) picks
+**minor when the public API hash changed, otherwise patch** (D8, "a breaking change is also a minor"). `netstandard`
+packages are **free**: the owner raises the major by pushing a tag (D7). A tag on HEAD is read as a fixed version when the
+release workflow runs, and "a manual tag on a commit no workflow runs on is never published" (l.154). This PR changes no
+public API, so without a tag the engine would ship `MintPlayer.SourceGenerators` 13.1.3. The Attributes package does not
+change and is not released.
+
+## Decisions (design grill 2026-12-07)
+
+| # | Decision |
+|---|---|
+| D1 | **Base-constructor choice.** First drop a record's copy constructor and every constructor the derived class cannot call (D2). Then order by: (1) `[Obsolete(..., error: true)]` last; (2) `[ActivatorUtilitiesConstructor]` first; (3) warning-`[Obsolete]` last; (4) longest first; a tie keeps declaration order (F5). Without marked constructors this is #222's design: current → obsolete → obsolete-error, longest within each rank. A callable constructor is never removed, only lowered. |
+| D2 | **Accessible** = `public`, `protected`, `protected internal`, or `internal`/`private protected` in an assembly that `GivesAccessTo` the compilation's assembly. Every type that calls a base constructor is in source, so the compilation's assembly is the right "within". When only inaccessible constructors exist, the error moves (CS7036/CS0122) and no diagnostic is added. |
+| D3 | **`[ActivatorUtilitiesConstructor]`** is recognised by name (`Microsoft.Extensions.DependencyInjection.ActivatorUtilitiesConstructorAttribute`); no package reference needed. Several marked constructors: the ordering decides among them. The rationale for ranking it above warning-obsolete: a CS0618 warning is cheaper than a run-time "unable to resolve" from forwarding an unmarked constructor whose extra services DI doesn't have. Error-obsolete still never wins while anything else exists. The generated constructor itself is **not** marked: a user's marked hand-written constructor plus a marked generated one would make `ActivatorUtilities` throw. |
+| D4 | Parameterless constructors stay in the ranking. A parameterless winner takes today's fallback: recurse when the base gets a generated constructor, otherwise forward nothing (`base()`). |
+| D5 | Obsolete is read from the `System.ObsoleteAttribute` symbol: error when its second constructor argument is `true`. A `DiagnosticId` changes the reported id, not the rank. When only obsolete constructors remain, one is forwarded and its warning or error shows, as in hand-written code: no `#pragma`, no `[Obsolete]` on the generated constructor. |
+| D6 | **Null guards follow the member's nullable annotation only.** No attribute property, no switch, always on. A parameter is guarded when at least one `[Inject]` or `[Options]` member assigned from it has a reference type (`IsReferenceType`) annotated `NotAnnotated`. Not guarded: `Annotated` (`IDep?`, already optional), `None` (nullable-oblivious code), value types and `Nullable<T>`, unconstrained `T` and `T : notnull` (not `IsReferenceType`; `Repo<string?>` may legally receive null). `T : class` is guarded. |
+| D7 | Not guarded either: the `IConfiguration` parameter the generator adds for `[Config]`/`[ConnectionString]` (no member stands behind it; a null still fails at the first `GetSection` as today), and parameters only forwarded to `base(...)` (the base owns them; a source base with `[Inject]` guards in its own generated constructor). |
+| D8 | **Guard form:** the first statements of the body, one per guarded parameter, in parameter order: `if (dep is null) throw new global::System.ArgumentNullException(nameof(dep));`. Nothing is assigned and `[PostConstruct]` does not run when a guard throws. One form for every target (C# 7.0+, probe 2), no compilation capability check. |
+| D9 | CliGenerator: the option's name is its first `--` alias **verbatim**, otherwise its first alias verbatim. The alias list passed alongside is settled by S5 (with or without the name). |
+| D10 | **Release.** `MintPlayer.SourceGenerators` **14.0.0**: a null passed for a non-nullable member now throws at run time, with no compile-time signal (unit tests passing `null!`); #222 changes the generated signature over bases with a longer obsolete constructor. The owner pushes `MintPlayer.SourceGenerators/v14.0.0` on the merge commit before the release workflow's versioning step, or pushes it and re-runs `dotnet-build-master` on that commit; otherwise the engine silently ships 13.1.3. `MintPlayer.CliGenerator`: whatever the engine computes (expected 13.1.2, patch). |
 
 ## Goals
 
 - G1: A class deriving from `AuthenticationHandler<TOptions>` with `[Inject]` members compiles without CS0618, and its
   constructor takes no `ISystemClock`.
 - G2: The generator never forwards a base constructor the derived class cannot call (CS0122) while an accessible one
-  exists, and never leaves a base with constructors uncalled (CS7036).
-- G3: `[Inject(ThrowIfNull = true)]` replaces the hand-written null-checking constructors of the #221 examples.
+  exists, never leaves a base with constructors uncalled (CS7036), and prefers the constructor a library marked for DI.
+- G3: A generated constructor rejects null for every dependency its members declare non-nullable, so the hand-written
+  null-checking constructors of the #221 examples can become `[Inject]` members.
 - G4: `tool add entity Invoice` parses `entity` as the positional value.
 
 ## Non-goals
 
-- A diagnostic for equally long base constructors (F5): no failing case.
-- `[ActivatorUtilitiesConstructor]` (D11), `[Experimental]` ranking.
-- `ArgumentException.ThrowIfNullOrEmpty` for strings (the issue's second example): an injected `string` is unusual, and
-  emptiness is a value rule, not a null rule.
-- Guards on `[Options]`, `[Config]` and `[ConnectionString]` members. `[Config]` already throws
-  `InvalidOperationException` for a missing value.
-- A project-wide default for `ThrowIfNull`, unless Q1 decides otherwise.
+- A diagnostic for equally ranked base constructors (F5), or for a base with only inaccessible constructors (D2).
+- `[Experimental]` in the ranking.
+- `ArgumentException.ThrowIfNullOrEmpty` for strings (the issue's second example): emptiness is a value rule, not a
+  nullability rule.
+- An opt-out from the guards other than the annotation itself (`IDep?`).
+- Making generated output compile under C# 7.3 (probe 2: pre-existing).
 
 ## Requirements
 
-**R1: Ranking (#222).** Rewrite the selection in `GetBaseParameters` per D1-D3. Keep parameterless constructors, order
-by `ObsoleteRank` then by length descending, and return the winner's parameters only when it has any. Use the existing
-attribute helper (`IsAttribute`) rather than a display-string compare.
+**R1: Ranking (#222, D1/D3-D5).** Rewrite the selection in `GetBaseParameters`. Keep parameterless constructors, filter
+per R2 and the copy constructor, order by the four D1 keys, and return the winner's parameters only when it has any;
+otherwise the D4 fallback. Use the existing attribute helper (`IsAttribute`) rather than display-string compares.
 
-**R2: Accessibility (F4).** Thread the compilation's assembly (`type.ContainingAssembly` of the type being generated)
-from `ComputeParameters` into `GetBaseParameters`, and drop inaccessible constructors before ranking (D5).
+**R2: Accessibility (D2).** Pass the compilation's assembly (`type.ContainingAssembly` of the type being generated) from
+`ComputeParameters` into `GetBaseParameters` and drop inaccessible constructors before ranking.
 
-**R3: `ThrowIfNull` (#221).** Add `public bool ThrowIfNull { get; set; }` to `InjectAttribute`, with XML docs (it
-throws on null, has no effect on value types and nullable members, and forwarded-only parameters are not checked).
-Read the named argument where `[Inject]` is collected (`InjectSourceGenerator.cs:294`). Carry it on the merged
-`Parameter` (OR across members) and decide D8 in the transform stage. The model gets
-`InjectField.ThrowIfNull` (a `bool`; no Roslyn types, so the pipeline guard and equality need nothing new).
+**R3: Guard computation (#221, D6/D7).** In `ComputeParameters`, mark a parameter `Guarded` when a member assigned from it
+qualifies (D6), OR-ed across merged members. The model gets `InjectField.ThrowIfNull` (a `bool`; no Roslyn types, so
+the pipeline guard and generated equality need nothing new). Forwarded-only parameters and the `IConfiguration`
+parameter are never marked.
 
-**R4: Emission (#221).** `WriteConstructor` writes the guards (D7) before the first assignment, so a null never reaches
-a member or `[PostConstruct]`.
+**R4: Emission (#221, D8).** `WriteConstructor` writes the guards before the first assignment.
 
-**R5: INJECT009 (#221).** Descriptor in `InjectSourceGenerator.Rules.cs`, an entry in `AnalyzerReleases.Unshipped.md`,
-and an emit site in member collection (D9).
+**R5: Existing tests and snapshots.** `ProducerSnapshotTests.InjectConstructors.verified.txt` and any snapshot with a
+non-nullable `[Inject]` member gain guards: review and accept. Any existing test that constructs a generated type with
+null arguments is updated to pass instances (or the member becomes `?` where null is the point of the test).
 
-**R6: Option names (#220).** `GetOptionName` returns the alias untouched. Set the alias list per S5.
+**R6: Option names (#220, D9).** `GetOptionName` returns the alias untouched. Set the alias list per S5.
 
-**R7: Docs and release.** `SourceGenerators/CHANGELOG.md` gets a new top entry (expected `13.2.0`: new public API
-`InjectAttribute.ThrowIfNull` and INJECT009). Every csproj carries `0.0.0-PLACEHOLDER`, because versions come from the
-per-package tags (`MintPlayer.SourceGenerators/v13.1.2`, `MintPlayer.CliGenerator/v13.1.1`), so no csproj changes. The
-CliGenerator bullet names its own package, which has its own version line. Behaviour changes to list:
-
-- A base with a longer obsolete constructor is now forwarded through the current one, so the generated signature drops
-  the obsolete-only parameters (e.g. `ISystemClock`). Hand-written `new X(...)` calls lose that argument. DI is
-  unaffected.
-- CLI error messages read `Option '--entity' is required.` instead of `Option 'entity' ...`.
-
-Also update the `[Inject]` section of the package README with `ThrowIfNull` and the base-constructor rule.
+**R7: Docs and release (D10).**
+- `SourceGenerators/CHANGELOG.md`, new top entry `## 14.0.0` naming `MintPlayer.SourceGenerators`, with:
+  - `### Breaking changes`:
+    - Null guards. A member's annotation now has a run-time meaning: `IDep` throws on null, `IDep?` stays optional.
+      Migration: annotate the members that may be null with `?`, and pass instances in tests instead of `null!`.
+    - Signature change over bases with a longer obsolete constructor: the obsolete-only parameters (e.g. `ISystemClock`)
+      disappear, and hand-written `new X(...)` calls lose that argument. DI is unaffected.
+  - `### Fixed`: #222, and the CS0122 from F4.
+  - `### Added`: `[ActivatorUtilitiesConstructor]` is honoured.
+- A `MintPlayer.CliGenerator` bullet under `### Changed`: dashes kept in option names, error text names
+  `'--entity'`, and a name lookup `GetValue("entity")` must become `"--entity"`.
+- The `[Inject]` section of the package README covers:
+  - the null rule (D6/D7) and its form (D8);
+  - how a nullable-unaware project marks an optional dependency (`?`, or `#nullable enable annotations` /
+    `<Nullable>annotations</Nullable>`), and that oblivious members get no guard;
+  - the base-constructor rule (D1);
+  - the C# 8 requirement (probe 2).
 
 ## Spikes (each a RED test that stays as a test case)
 
 | # | Question | How | Expect |
 |---|---|---|---|
-| S1 | Confirm #222 on master | T1/T10 fixture: compiled base with `[Obsolete] (IMa, IMb, IMc)` and `(IMa, IMb)`, derived `[Inject] IMd` | today `(IMd, IMa, IMb, IMc) : base(a, b, c)` plus CS0618 → RED |
+| S1 | Confirm #222 on master | T1/T10 | today `(IMd, IMa, IMb, IMc) : base(a, b, c)` plus CS0618 → RED |
 | S2 | Do the source-chain regressions hold on master? | T5, T6 (F2, F3) | green today, and they must stay green |
-| S3 | Confirm F4, and that `GivesAccessTo` covers the same-assembly case | T8 (compiled base, `internal (IMa, IMb)` + `public (IMa)`), T9 (source base, `internal` ctor) | T8 CS0122 today → RED; T9 green |
-| S4 | Does the D7 guard compile warning-free under `#nullable enable` for an interface, an unconstrained `T`, and `T : class`, and with C# 7.3 parse options? | hand-written expected output through the harness | no warnings; settles D7 (fall back to `?? throw` on assignment if not) |
-| S5 | Is #220's diagnosis right, and what alias list should go with the name? | emit the issue's `AddCommand`, parse `add entity Invoice` with System.CommandLine 2.0.15; then try the name `"--entity"` with aliases `["--entity"]` and `[]`; check parse, help text and error text | RED today; choose the variant that parses and lists `--entity` once in help |
+| S3 | Confirm F4, and that `GivesAccessTo` covers the same-assembly case | T8, T9 | T8 CS0122 today → RED; T9 green |
+| S4 | ~~Does the guard compile everywhere the output already does?~~ | probes 1 and 2 | **done**: yes (C# 7.0+; output already needs 8.0) |
+| S5 | Is #220's diagnosis right, and what alias list goes with the name? | emit the issue's `AddCommand`, parse `add entity Invoice` with System.CommandLine 2.0.15; then the name `"--entity"` with aliases `["--entity"]` and `[]`; check parse, help text and error text | RED today; choose the variant that parses and lists `--entity` once in help |
 
 ## Test cases
 
-`run.Errors.Should().BeEmpty(run.ErrorText)` everywhere. Where the behaviour is run-time behaviour, `run.Emit()`,
-create the instance, and check the members.
+`run.Errors.Should().BeEmpty(run.ErrorText)` everywhere. For run-time behaviour: `run.Emit()`, create the instance,
+check the members.
 
 ### `Generators/InjectBaseConstructorRankingTests.cs` (fixtures next to `InjectBaseMergeFixtures.cs`)
 
@@ -190,19 +232,27 @@ create the instance, and check the members.
 | T8 | Compiled base `internal (A, B)` + `public (A)`; also `private protected (A, B)`; also `protected internal (A, B)` | `: base(a)`, `: base(a)`, `: base(a, b)` |
 | T9 | Source base in the same compilation with `internal (A, B)` + `public (A)` | `: base(a, b)` |
 | T10 | Generic compiled base shaped like `AuthenticationHandler<TOptions>` (`IOpt<T>, ILf, IEnc` current; `+ IClock` obsolete); derived `: Handler<MyOptions>` with `[Inject] ISession` | `(ISession session, IOpt<MyOptions> options, ILf lf, IEnc enc) : base(options, lf, enc)`; no CS0618; run-time member check |
+| T11 | `[ActivatorUtilitiesConstructor] (A)` + `(A, B)` | `: base(a)` |
+| T12 | `[ActivatorUtilitiesConstructor][Obsolete] (A)` + current `(A, B)` | `: base(a)`; CS0618 present (D3) |
+| T13 | `[ActivatorUtilitiesConstructor][Obsolete(error: true)] (A)` + current `(A, B)` | `: base(a, b)`; no CS0619 |
+| T14 | Two marked: `(A)` and `(A, B)` | `: base(a, b)` |
+| T15 | Derived class with a hand-written `[ActivatorUtilitiesConstructor]` ctor and `[Inject]` members | the generated ctor carries no `[ActivatorUtilitiesConstructor]`; `ActivatorUtilities.CreateInstance` picks the marked one |
 
 ### `Generators/InjectNullGuardTests.cs`
 
 | ID | Scenario | Expected |
 |---|---|---|
-| N1 | `[Inject(ThrowIfNull = true)] IDep dep` | guard is the first statement; null → `ArgumentNullException` with `ParamName == "dep"`; non-null → assigned |
-| N2 | No flag | no guard; `ProducerSnapshotTests.InjectConstructors` unchanged |
-| N3 | Two members of one type, one flagged | one guard on the merged parameter |
-| N4 | Flag on `IDep?` and on `int` | INJECT009 for each, no guard |
-| N5 | Flag on `T dep` in `partial class Repo<T>`; also `where T : class` | guard compiles; null throws at run time |
-| N6 | Guard plus `[PostConstruct]` | null throws before `PostConstruct` runs |
-| N7 | In-source base with a flagged member; derived adds an unflagged one | derived has no guard for the forwarded parameter; null still throws (from the base) |
-| N8 | Flag on a member of a `struct` and of a `record` | compiles; guard present (type kinds, #193) |
+| N1 | `[Inject] IDep dep` under `#nullable enable` | guard is the first statement; null → `ArgumentNullException` with `ParamName == "dep"`; non-null → assigned |
+| N2 | `[Inject] IDep? dep` | optional, no guard; null accepted |
+| N3 | `[Inject] IDep dep` under `#nullable disable` (oblivious) | no guard; null accepted |
+| N4 | `[Inject] IDep dep` under `#nullable enable annotations` | guarded |
+| N5 | Two members of one type, one `IDep`, one `IDep?` | one parameter, required, one guard |
+| N6 | `partial class Repo<T>` with `[Inject] T dep`: unconstrained, `where T : notnull`, `where T : class` | guard only for `T : class`; all compile |
+| N7 | `[Inject] int`, `[Inject] int?`, `[Inject] SomeStruct` | no guards |
+| N8 | Guard plus `[PostConstruct]` and `[Config]` | null throws before any assignment and before `PostConstruct`; the `IConfiguration` parameter has no guard |
+| N9 | `[Options] IOptions<Settings> options` | guarded |
+| N10 | In-source base with `[Inject] IDep dep`; derived adds `[Inject] IOther other` | derived guards only `other`; null for `dep` still throws (from the base) |
+| N11 | `[Inject] IDep dep` in a `struct`, a `record` and a `record struct` | compiles; guard present (type kinds, #193) |
 
 ### `Generators/CliCommandFeatureTests.cs` (plus a run-time parse test)
 
@@ -219,27 +269,18 @@ Run the full suite once, at the end.
 
 ## Milestones (red → green, one PR)
 
-1. **M1 Spikes.** S1-S5 written as the RED tests above (T1-T10, C2), plus the S4 probe. Commit. Adjust D7/D10 to the
-   outcomes before going on.
-2. **M2 #222.** R1 + R2. T1-T10 green.
-3. **M3 #221.** R3-R5. N1-N8 green.
+1. **M1 Spikes.** S1-S3 and S5 written as the RED tests above (T1-T15, N1-N11, C2). Commit. Adjust D9 to S5's outcome.
+2. **M2 #222.** R1 + R2. T1-T15 green.
+3. **M3 #221.** R3-R5. N1-N11 green; snapshots reviewed and accepted.
 4. **M4 #220.** R6. C1-C5 green.
-5. **M5 Docs.** R7: CHANGELOG, README, `AnalyzerReleases.Unshipped.md`. Full `MintPlayer.SourceGenerators.Tests`
-   run. Open the PR with `Fixes #220`, `Fixes #221`, `Fixes #222`.
-
-## Open decisions (owner)
-
-| # | Question | Recommendation |
-|---|---|---|
-| Q1 | `ThrowIfNull` only per member, or also a project-wide default (MSBuild property or `[assembly: ...]`)? | Per member only. A project default needs `CompilerVisibleProperty` plumbing no package has yet, and turning it on changes every generated constructor. |
-| Q2 | Name: `ThrowIfNull`, `ThrowOnNull` or `NullCheck`? | `ThrowIfNull`, after `ArgumentNullException.ThrowIfNull`. |
-| Q3 | Release #222's signature change as a minor (`13.2.0`) or a major? | Minor. Only classes over a base with a longer obsolete constructor change, and their old output warned. Unlike #196 (13.0.0), common shapes are untouched. |
+5. **M5 Docs.** R7. Full `MintPlayer.SourceGenerators.Tests` run. Open the PR with `Fixes #220`, `Fixes #221`,
+   `Fixes #222`, and the D10 tag instruction in the description.
 
 ## Acceptance criteria
 
-- T1-T10, N1-N8 and C1-C5 green, and the full `MintPlayer.SourceGenerators.Tests` suite green.
+- T1-T15, N1-N11 and C1-C5 green, and the full `MintPlayer.SourceGenerators.Tests` suite green.
 - A scratch project (not committed) with `FrameworkReference Microsoft.AspNetCore.App`, a
   `partial class ApiTokenAuthenticationHandler : AuthenticationHandler<AuthenticationSchemeOptions>` with one
   `[Inject]` member, built against the local generator, has no CS0618 and a constructor without `ISystemClock`. This
   is the change that lets MintPlayer.Spark drop its hand-written handler constructors (MintPlayer/MintPlayer.Spark#776).
-- CHANGELOG lists the behaviour changes from R7.
+- CHANGELOG and README carry R7.
