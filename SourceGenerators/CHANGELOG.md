@@ -15,6 +15,10 @@ A member's nullable annotation now has a run-time meaning: the generated `[Injec
 `ArgumentNullException` for a null dependency that is declared non-nullable. A major release, because code that
 compiled before can now throw at run time. Read **Breaking changes** before upgrading.
 
+**13.2.0 has the same code and is withdrawn.** The release run published it before the 14.0.0 tag was pushed. The public
+`InjectField` model gained `ThrowIfNull`, so the versioning engine counted a changed API and computed a minor. 13.2.0 is
+unlisted on nuget.org and deleted from GitHub Packages, so take 14.0.0 instead.
+
 ### Breaking changes
 
 - **Non-nullable dependencies are checked for null** (#221). For every `[Inject]` or `[Options]` member whose type is
