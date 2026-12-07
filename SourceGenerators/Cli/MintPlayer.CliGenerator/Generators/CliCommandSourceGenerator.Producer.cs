@@ -221,9 +221,12 @@ internal sealed class CliCommandProducer : Producer
         {
             var option = command.Options[i];
             var variableName = $"option{NormalizeIdentifier(option.PropertyName)}";
-            var optionNameLiteral = GetOptionName(option).ToStringLiteral();
-            var aliasExpression = option.Aliases.Count > 0
-                ? $"new[] {{ {string.Join(", ", option.Aliases.Select(a => a.ToStringLiteral()))} }}"
+            var optionName = GetOptionName(option);
+            var optionNameLiteral = optionName.ToStringLiteral();
+            // The name is not repeated as an alias of itself.
+            var aliases = option.Aliases.Where(a => a != optionName).ToList();
+            var aliasExpression = aliases.Count > 0
+                ? $"new[] {{ {string.Join(", ", aliases.Select(a => a.ToStringLiteral()))} }}"
                 : "global::System.Array.Empty<string>()";
             writer.WriteLine($"var {variableName} = new global::System.CommandLine.Option<{option.PropertyType}>({optionNameLiteral}, {aliasExpression});");
             if (!string.IsNullOrWhiteSpace(option.Description))
@@ -356,26 +359,30 @@ internal sealed class CliCommandProducer : Producer
         return builder.ToString();
     }
 
+    /// <summary>
+    /// The option's name: its first <c>--</c> alias, otherwise its first alias, verbatim, as System.CommandLine 2.0
+    /// names its own options. The parser matches the name as a token too, so a name stripped of its dashes made a
+    /// positional value equal to it parse as the option, and help listed the option without the dashes to type (#220).
+    /// </summary>
     private static string GetOptionName(CliOptionDefinition option)
     {
         foreach (var alias in option.Aliases)
         {
             if (alias.StartsWith("--", StringComparison.Ordinal) && alias.Length > 2)
             {
-                return alias.TrimStart('-');
+                return alias;
             }
         }
 
         foreach (var alias in option.Aliases)
         {
-            var trimmed = alias.TrimStart('-');
-            if (!string.IsNullOrWhiteSpace(trimmed))
+            if (!string.IsNullOrWhiteSpace(alias.TrimStart('-')))
             {
-                return trimmed;
+                return alias;
             }
         }
 
-        return option.PropertyName.ToKebabCase();
+        return "--" + option.PropertyName.ToKebabCase();
     }
 
     private readonly struct OptionBinding

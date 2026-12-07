@@ -52,6 +52,13 @@ internal class InjectProducer : Producer
 
         using (writer.OpenBlock(string.Empty))
         {
+            // Null guards first, so a null argument assigns nothing and [PostConstruct] does not run (#221). Only the
+            // parameters a non-nullable member of this type is assigned from carry one: the base guards its own.
+            foreach (var parameter in classInfo.Parameters.Where(p => p.ThrowIfNull))
+            {
+                writer.WriteLine($"if ({parameter.Name} is null) throw new global::System.ArgumentNullException(nameof({parameter.Name}));");
+            }
+
             // [Inject] and [Options] member assignments
             foreach (var assignment in classInfo.Assignments)
             {
