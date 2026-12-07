@@ -149,6 +149,40 @@ optional parameters, placed after the required ones.
 `[Inject]` goes on a field, or on a get-only or init-only property. A property with an ordinary setter
 (`{ get; set; }`) is not assigned by the generated constructor; the generator reports INJECT008 (a warning) for it.
 
+The generated code needs C# 8 or later: every generated file starts with `#nullable enable`. A .NET Framework or
+netstandard project defaults to C# 7.3, so set `<LangVersion>` there.
+
+### Null checks
+
+The member's nullable annotation says whether its dependency may be null, and the generated constructor enforces it.
+A member whose type is a non-nullable reference type is checked before anything is assigned:
+
+```csharp
+public partial class Signer
+{
+    [Inject] private readonly ISigningKey key;       // checked
+    [Inject] private readonly ILogger<Signer>? logger; // optional, may be null
+}
+
+// generated:
+public Signer(ISigningKey key, ILogger<Signer>? logger = default)
+{
+    if (key is null) throw new global::System.ArgumentNullException(nameof(key));
+    this.key = key;
+    this.logger = logger;
+}
+```
+
+- `IDep?` is optional and never checked. Write `?` on every dependency that may really be null.
+- The same goes for `[Options]` members (`IOptions<T>`).
+- Value types and `Nullable<T>` are never checked, nor is a type parameter unless it is constrained to `class`.
+- A parameter that is only passed on to the base constructor is not checked here: the base checks its own.
+- The `IConfiguration` parameter the generator adds for `[Config]` and `[ConnectionString]` is not checked.
+- Code without nullable reference types (no `#nullable enable`, no `<Nullable>`) says nothing about null, so it gets
+  no checks. To mark a dependency optional there, write `IDep?` (a CS8632 warning), or turn on annotations without
+  the warnings: `#nullable enable annotations` around the member, or `<Nullable>annotations</Nullable>` in the project.
+  Either one also turns on the checks for that code's non-nullable members.
+
 ### One parameter per service type, and inheritance
 
 A dependency is identified by its **type**, not by the member's name. Every distinct service type is one constructor
@@ -169,6 +203,32 @@ The parameters are the type's own members in declaration order, then the base co
 optional parameters go last. The `base(...)` call follows the base constructor's own signature, each argument picked
 by type. A parameter takes the name it first appears with; a different type whose name is already taken gets a
 numeric suffix (`dep2`). Members of the same type share one instance, also for a transient registration.
+
+### Which base constructor is called
+
+When the base class has several constructors, the generator forwards one of them:
+
+1. Constructors the derived class cannot call are skipped: `private`, and `internal` or `private protected` in another
+   assembly that does not grant it access (`InternalsVisibleTo`).
+2. A constructor marked `[ActivatorUtilitiesConstructor]` comes first: the library's constructor for DI.
+3. An `[Obsolete]` constructor comes after the current ones, and an `[Obsolete(..., error: true)]` one comes last.
+4. Within the same rank, the longest constructor wins.
+
+An obsolete constructor is never skipped, only ranked lower. A base whose constructors are all obsolete is still
+forwarded, with the same CS0618 warning hand-written code would get. For ASP.NET Core's
+`AuthenticationHandler<TOptions>`, this means the constructor without the obsolete `ISystemClock`:
+
+```csharp
+public partial class ApiTokenAuthenticationHandler : AuthenticationHandler<AuthenticationSchemeOptions>
+{
+    [Inject] private readonly ISession session;
+}
+// generated: public ApiTokenAuthenticationHandler(ISession session, IOptionsMonitor<AuthenticationSchemeOptions> options,
+//     ILoggerFactory logger, UrlEncoder encoder) : base(options, logger, encoder)
+```
+
+A marked constructor that is also `[Obsolete]` still beats an unmarked current one: a CS0618 warning is cheaper than
+a constructor whose extra services DI cannot resolve at run time.
 
 ### Records and structs
 

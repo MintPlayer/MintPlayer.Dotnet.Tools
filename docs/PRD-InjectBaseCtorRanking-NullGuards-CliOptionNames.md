@@ -62,10 +62,13 @@ return generatesConstructor ? GetBaseParameters(baseType.BaseType, depth + 1, ct
   partial class whose base has dependencies gets a forwarding constructor next to its hand-written `Middle()`. It is
   suppressed only when a hand-written constructor has the same signature (`HasMatchingConstructor`, l.168), and in that
   case `GetBaseParameters` picks that hand-written constructor by length. Pinned by a regression test (T6), not RED.
-- **F4: accessibility is not checked (to confirm by spike S3).** The filter excludes only `private`. An `internal` or
-  `private protected` constructor of a base in a referenced assembly wins when it is the longest, and `base(...)` then
-  fails with CS0122. `IAssemblySymbol.GivesAccessTo` and `Compilation.IsSymbolAccessibleWithin` both exist in Roslyn
-  4.0.0 (checked in the package's XML docs), the oldest Roslyn the package targets.
+- **F4: accessibility is not checked (confirmed by spike S3, narrower than expected).** The filter excludes only
+  `private`. A `private protected` constructor of a base in a referenced assembly wins when it is the longest, and
+  `base(...)` then fails with CS0122. A plain `internal` one does **not** reach the generator: Roslyn does not import
+  `internal` members from metadata unless the assembly grants `InternalsVisibleTo`, and then the constructor is
+  callable. The fix still checks both, so the rule holds whatever the import options. `IAssemblySymbol.GivesAccessTo`
+  and `Compilation.IsSymbolAccessibleWithin` both exist in Roslyn 4.0.0 (checked in the package's XML docs), the
+  oldest Roslyn the package targets.
 - **F5: ties.** `OrderByDescending` is stable, so between two equally ranked constructors the declaration order
   (metadata-table order for a compiled base) decides. That is deterministic, and it stays.
 - **F6: the harness.** A compiled base is a fixture class in `MintPlayer.SourceGenerators.Tests` passed as
@@ -115,9 +118,18 @@ out of scope: a .NET Framework or netstandard project on its default C# 7.3 cann
 `GetOptionName` (`SourceGenerators/Cli/MintPlayer.CliGenerator/Generators/CliCommandSourceGenerator.Producer.cs:359`)
 returns the first `--x` alias with `TrimStart('-')`. Its only caller is l.224, and l.228 emits
 `new Option<T>(name, aliases[])`. Nothing else uses the name: `GetValue` uses the generated variable. Every consumer pins
-System.CommandLine 2.0.15. That 2.0 matches an option's name as a token is **unverified** in this repo (spike S5). No
-test asserts the old name, and the `CliCommandTree` snapshot has no options. No test parses with the generated tree at
-run time yet.
+System.CommandLine 2.0.15. No test asserts the old name, and the `CliCommandTree` snapshot has no options (its
+`BuildCommand` has no parent, so it is dropped from the tree). No test parsed with the generated tree at run time.
+
+Spike S5 confirmed the diagnosis, and found a second symptom. `add entity Invoice` fails with "Required argument
+missing for command: 'add'." (twice), and help lists the options by their dash-less names, so the flags to type are
+not shown at all:
+
+```
+Options:
+  entity <entity>  The entity
+  v
+```
 
 ### Release mechanics
 
@@ -141,7 +153,7 @@ change and is not released.
 | D6 | **Null guards follow the member's nullable annotation only.** No attribute property, no switch, always on. A parameter is guarded when at least one `[Inject]` or `[Options]` member assigned from it has a reference type (`IsReferenceType`) annotated `NotAnnotated`. Not guarded: `Annotated` (`IDep?`, already optional), `None` (nullable-oblivious code), value types and `Nullable<T>`, unconstrained `T` and `T : notnull` (not `IsReferenceType`; `Repo<string?>` may legally receive null). `T : class` is guarded. |
 | D7 | Not guarded either: the `IConfiguration` parameter the generator adds for `[Config]`/`[ConnectionString]` (no member stands behind it; a null still fails at the first `GetSection` as today), and parameters only forwarded to `base(...)` (the base owns them; a source base with `[Inject]` guards in its own generated constructor). |
 | D8 | **Guard form:** the first statements of the body, one per guarded parameter, in parameter order: `if (dep is null) throw new global::System.ArgumentNullException(nameof(dep));`. Nothing is assigned and `[PostConstruct]` does not run when a guard throws. One form for every target (C# 7.0+, probe 2), no compilation capability check. |
-| D9 | CliGenerator: the option's name is its first `--` alias **verbatim**, otherwise its first alias verbatim. The alias list passed alongside is settled by S5 (with or without the name). |
+| D9 | CliGenerator: the option's name is its first `--` alias **verbatim**, otherwise its first alias verbatim, otherwise `--` plus the kebab-case property name (a bare name has the same bug). The aliases passed alongside are the **other** aliases: the name is not repeated, as in System.CommandLine 2.0's own `new Option<T>("--name", "-n")`. |
 | D10 | **Release.** `MintPlayer.SourceGenerators` **14.0.0**: a null passed for a non-nullable member now throws at run time, with no compile-time signal (unit tests passing `null!`); #222 changes the generated signature over bases with a longer obsolete constructor. The owner pushes `MintPlayer.SourceGenerators/v14.0.0` on the merge commit before the release workflow's versioning step, or pushes it and re-runs `dotnet-build-master` on that commit; otherwise the engine silently ships 13.1.3. `MintPlayer.CliGenerator`: whatever the engine computes (expected 13.1.2, patch). |
 
 ## Goals
@@ -183,7 +195,7 @@ parameter are never marked.
 non-nullable `[Inject]` member gain guards: review and accept. Any existing test that constructs a generated type with
 null arguments is updated to pass instances (or the member becomes `?` where null is the point of the test).
 
-**R6: Option names (#220, D9).** `GetOptionName` returns the alias untouched. Set the alias list per S5.
+**R6: Option names (#220, D9).** `GetOptionName` returns the alias untouched; the alias array excludes the name.
 
 **R7: Docs and release (D10).**
 - `SourceGenerators/CHANGELOG.md`, new top entry `## 14.0.0` naming `MintPlayer.SourceGenerators`, with:
@@ -205,13 +217,17 @@ null arguments is updated to pass instances (or the member becomes `?` where nul
 
 ## Spikes (each a RED test that stays as a test case)
 
-| # | Question | How | Expect |
+| # | Question | How | Outcome on master (M1: 22 of 37 tests red, every one for the stated reason) |
 |---|---|---|---|
-| S1 | Confirm #222 on master | T1/T10 | today `(IMd, IMa, IMb, IMc) : base(a, b, c)` plus CS0618 → RED |
-| S2 | Do the source-chain regressions hold on master? | T5, T6 (F2, F3) | green today, and they must stay green |
-| S3 | Confirm F4, and that `GivesAccessTo` covers the same-assembly case | T8, T9 | T8 CS0122 today → RED; T9 green |
-| S4 | ~~Does the guard compile everywhere the output already does?~~ | probes 1 and 2 | **done**: yes (C# 7.0+; output already needs 8.0) |
-| S5 | Is #220's diagnosis right, and what alias list goes with the name? | emit the issue's `AddCommand`, parse `add entity Invoice` with System.CommandLine 2.0.15; then the name `"--entity"` with aliases `["--entity"]` and `[]`; check parse, help text and error text | RED today; choose the variant that parses and lists `--entity` once in help |
+| S1 | Confirm #222 | T1-T4, T7, T10 | **Confirmed.** The obsolete longest constructor is forwarded (CS0618); an error-obsolete one gives CS0619 (T3); an obsolete one beats a current parameterless one (T4). T2 green: an only-obsolete base was already forwarded. |
+| S2 | Do the source-chain regressions hold? | T5, T6 (F2, F3) | **Green**, as predicted, and they stay green. |
+| S3 | Confirm F4 | T8, T9 | **Confirmed for `private protected`** (CS0122). `internal` and `protected internal` green: `internal` is not imported from metadata (F4). T9 green. |
+| S4 | Does the guard compile everywhere the output already does? | probes 1 and 2 | **Done before M1:** yes (C# 7.0+; the output already needs 8.0). |
+| S5 | Is #220's diagnosis right? | the issue's `AddCommand`, parsed with System.CommandLine 2.0.15 | **Confirmed**, plus the help symptom (see #220 findings). Settled D9: the name is not repeated as an alias. |
+
+The marker tests: T11 and T12 red; T13 and T14 green (the longest constructor already won there); T15 green, a pin.
+The null-guard tests: every guarded case red (no guard emitted); the unguarded cases (N2, N3, N6 without `class`, N7)
+green, pins.
 
 ## Test cases
 
@@ -229,7 +245,7 @@ check the members.
 | T5 | Unmarked partial chain over a source base without explicit ctors, grandparent with `[Inject]` deps | grandparent's parameters still forwarded (regression) |
 | T6 | As T5, but the middle class declares `public Middle() {}` (F3) | still forwarded; compiles |
 | T7 | Unmarked partial derived from T1's base, with and without a hand-written `(A, B)` ctor | a generated `(A, B)` forwarding ctor; none when the hand-written one exists |
-| T8 | Compiled base `internal (A, B)` + `public (A)`; also `private protected (A, B)`; also `protected internal (A, B)` | `: base(a)`, `: base(a)`, `: base(a, b)` |
+| T8 | Compiled base `internal (A, B)` + `public (A)`; also `private protected (A, B)`; also `protected internal (A, B)` | `: base(a)`, `: base(a)`, `: base(a, b)` (only `private protected` was red: F4) |
 | T9 | Source base in the same compilation with `internal (A, B)` + `public (A)` | `: base(a, b)` |
 | T10 | Generic compiled base shaped like `AuthenticationHandler<TOptions>` (`IOpt<T>, ILf, IEnc` current; `+ IClock` obsolete); derived `: Handler<MyOptions>` with `[Inject] ISession` | `(ISession session, IOpt<MyOptions> options, ILf lf, IEnc enc) : base(options, lf, enc)`; no CS0618; run-time member check |
 | T11 | `[ActivatorUtilitiesConstructor] (A)` + `(A, B)` | `: base(a)` |

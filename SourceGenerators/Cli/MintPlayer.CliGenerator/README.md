@@ -59,6 +59,11 @@ The generator creates:
 - A `{RootCommand}CliExtensions` class with `Add{RootCommand}` on `IServiceCollection`, `Build{RootCommand}` on `IServiceProvider` and `Invoke{RootCommand}Async` on `IHost`, to register, build and execute the command tree.
 - Recognition of non-nested partial command classes linked via `[CliParentCommand]`.
 
+An option is named after its first `--` alias, dashes included (`--verbose`), and its other aliases (`-v`) stay
+aliases. Without a `--` alias the first alias is the name; without any alias, `--` plus the property name in kebab case.
+So help shows the flags as they are typed, an error names `'--times'`, and a positional value that happens to equal an
+option's name without dashes (`greet verbose`) is read as the value.
+
 A command can be a `class` or a `record` (`record class`), at top level or nested in a partial class, record,
 struct, record struct or interface. `Execute` receives the invocation's cancellation token, which is cancelled
 on Ctrl+C.

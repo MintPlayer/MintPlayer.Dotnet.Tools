@@ -3,6 +3,61 @@
 This changelog covers every package under `SourceGenerators/`. They are versioned in lockstep, so one entry applies
 to all of them, except `MintPlayer.SourceGenerators.TestHarness`, which follows its own version line (see 13.1.0).
 
+## 14.0.0
+
+`MintPlayer.SourceGenerators` 14.0.0 and `MintPlayer.CliGenerator` 13.1.2. Fixes
+[#222](https://github.com/MintPlayer/MintPlayer.Dotnet.Tools/issues/222),
+[#221](https://github.com/MintPlayer/MintPlayer.Dotnet.Tools/issues/221) and
+[#220](https://github.com/MintPlayer/MintPlayer.Dotnet.Tools/issues/220). Design, spikes and the decisions from the
+design grill: [`docs/PRD-InjectBaseCtorRanking-NullGuards-CliOptionNames.md`](../docs/PRD-InjectBaseCtorRanking-NullGuards-CliOptionNames.md).
+
+A member's nullable annotation now has a run-time meaning: the generated `[Inject]` constructor throws
+`ArgumentNullException` for a null dependency that is declared non-nullable. A major release, because code that
+compiled before can now throw at run time. Read **Breaking changes** before upgrading.
+
+### Breaking changes
+
+- **Non-nullable dependencies are checked for null** (#221). For every `[Inject]` or `[Options]` member whose type is
+  a reference type annotated as not nullable (`IDep dep` under `#nullable enable`), the constructor starts with
+  `if (dep is null) throw new global::System.ArgumentNullException(nameof(dep));`, before anything is assigned or
+  `[PostConstruct]` runs. Nothing changes at compile time. A test that passes `null!` for a dependency it doesn't use
+  now throws: pass an instance, or declare the member `IDep?` if null is a valid value. Not checked: `IDep?` members,
+  nullable-oblivious code, value types, a type parameter without a `class` constraint, the `IConfiguration` parameter
+  added for `[Config]`, and parameters only forwarded to the base constructor (the base checks its own).
+- **A base with a longer `[Obsolete]` constructor is forwarded through the current one** (#222). The generated
+  signature loses the parameters only the obsolete constructor took (e.g. `ISystemClock` for ASP.NET Core's
+  `AuthenticationHandler<TOptions>`), so a hand-written `new X(...)` call has an argument too many: drop it. Code
+  resolved by the container is unaffected.
+
+### Fixed
+
+- **CS0618 from the generated constructor when the base's longest constructor is obsolete** (#222). The base's
+  constructors are ranked instead: a current one before an `[Obsolete]` one, an `[Obsolete(..., error: true)]` one
+  last, and the longest within each rank. An obsolete constructor is never skipped, so a base whose constructors are
+  all obsolete is still forwarded, with the warning hand-written code would get. A current parameterless constructor
+  now beats an obsolete parameterized one (`base()`).
+- **CS0122 when the base's longest constructor is `private protected` in another assembly.** A constructor the derived
+  class cannot call is no longer forwarded.
+- **CS0619 when the base's longest constructor is error-obsolete**, while a callable one existed.
+
+### Added
+
+- **`[ActivatorUtilitiesConstructor]` on a base constructor is honoured.** The constructor a library marks for DI is
+  forwarded even when a longer one exists, and even when it is warning-obsolete: a CS0618 warning is cheaper than a
+  constructor whose extra services DI cannot resolve at run time. It never wins when it is error-obsolete. The
+  generated constructor itself is not marked, so a hand-written marked constructor keeps working with
+  `ActivatorUtilities`.
+
+### Changed (`MintPlayer.CliGenerator`)
+
+- **An option is named with its dashes** (#220). `[CliOption("--entity")]` used to emit
+  `new Option<string>("entity", new[] { "--entity" })`. System.CommandLine 2.0 matches an option's name as a token, so
+  `tool add entity Invoice` read `entity Invoice` as `--entity Invoice` ("Required argument missing"), and help listed
+  the option as `entity` instead of `--entity`. The name is now the first `--` alias verbatim, the other aliases stay
+  aliases, and an option without aliases is named `--` plus its kebab-case property name. Error messages name
+  `'--entity'`. Hand-written code that looks an option up by name (`parseResult.GetValue<string>("entity")`) must use
+  `"--entity"`.
+
 ## 13.1.0
 
 Design and decisions: [`docs/PRD-ImplementInterfaceAttribute.md`](../docs/PRD-ImplementInterfaceAttribute.md).
