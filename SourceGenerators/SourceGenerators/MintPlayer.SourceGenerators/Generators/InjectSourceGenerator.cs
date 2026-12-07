@@ -19,6 +19,10 @@ public class InjectSourceGenerator : IncrementalGenerator
 
     private const string IConfigurationType = "global::Microsoft.Extensions.Configuration.IConfiguration";
 
+    // Read off a base class's constructors to choose the one the generated : base(...) calls (#222).
+    private const string ObsoleteAttributeName = "System.ObsoleteAttribute";
+    private const string ActivatorUtilitiesConstructorAttributeName = "Microsoft.Extensions.DependencyInjection.ActivatorUtilitiesConstructorAttribute";
+
     /// <summary>The attributes that opt a type in. Any one of them on a member makes the type a target.</summary>
     private static readonly string[] MarkerAttributeNames =
     [
@@ -175,7 +179,7 @@ public class InjectSourceGenerator : IncrementalGenerator
             IsGeneric = type.TypeParameters.Length > 0,
             IsValueType = type.IsValueType,
             ConstructorAccessibility = GetConstructorAccessibility(type, parameters),
-            Parameters = parameters.Select(p => new Models.InjectField { Type = p.Type, Name = p.Name, IsNullable = p.IsOptional }).ToList(),
+            Parameters = parameters.Select(p => new Models.InjectField { Type = p.Type, Name = p.Name, IsNullable = p.IsOptional, ThrowIfNull = p.ThrowIfNull }).ToList(),
             BaseConstructorArguments = computed.BaseArguments,
             Assignments = computed.Assignments,
             ConfigFields = members.ConfigFields,
@@ -371,6 +375,21 @@ public class InjectSourceGenerator : IncrementalGenerator
     private static bool IsIConfiguration(ITypeSymbol type)
         => type is INamedTypeSymbol named && named.IsAttribute("Microsoft.Extensions.Configuration.IConfiguration");
 
+    /// <summary>
+    /// Whether the member's own declaration says its value is never null (#221): a reference type annotated as not
+    /// nullable. <c>IDep?</c> is optional instead; nullable-oblivious code (<see cref="NullableAnnotation.None"/>) says
+    /// nothing, so it gets no guard. A type parameter counts only with a <c>class</c> constraint that is not
+    /// <c>class?</c>: an unconstrained or <c>notnull</c> <c>T</c> may be a nullable type argument or a value type.
+    /// </summary>
+    private static bool IsDeclaredNonNull(ITypeSymbol type)
+    {
+        if (!type.IsReferenceType || type.NullableAnnotation != NullableAnnotation.NotAnnotated)
+            return false;
+
+        return type is not ITypeParameterSymbol typeParameter
+            || typeParameter.HasReferenceTypeConstraint && typeParameter.ReferenceTypeConstraintNullableAnnotation == NullableAnnotation.NotAnnotated;
+    }
+
     #endregion
 
     #region Constructor parameters
@@ -389,6 +408,12 @@ public class InjectSourceGenerator : IncrementalGenerator
         public bool IsOptional { get; set; } = IsOptional;
         public ITypeSymbol? Symbol { get; } = Symbol;
         public bool IsAnnotated => Symbol?.NullableAnnotation == NullableAnnotation.Annotated;
+
+        /// <summary>
+        /// Checked for null first thing in the constructor (#221): a member of this type's own is assigned from it and
+        /// declares its value non-null. Never set for a parameter that is only forwarded to <c>base(...)</c>.
+        /// </summary>
+        public bool ThrowIfNull { get; set; }
 
         /// <summary>
         /// The same service: a dependency is identified by its type alone (#196), never by its name. Nullability is
@@ -460,20 +485,25 @@ public class InjectSourceGenerator : IncrementalGenerator
         if (members.NeedsConfiguration)
             Add(new Parameter(IConfigurationType, IConfigurationType, "__configuration", false, null));
 
+        // A member that declares its value non-null guards the parameter it is assigned from; a parameter shared with
+        // a nullable member is guarded too, because required wins (#221).
         var assignments = new List<Models.MemberAssignment>();
         foreach (var (field, fieldType) in members.InjectFields)
         {
             var parameter = Add(new Parameter(field.Type!, fieldType.ToDisplayString(MatchTypeFormat), field.Name!, field.IsNullable, fieldType));
+            parameter.ThrowIfNull |= IsDeclaredNonNull(fieldType);
             assignments.Add(new Models.MemberAssignment { Member = field.Name!, Parameter = parameter.Name });
         }
 
         foreach (var (field, fieldType) in members.OptionsFields)
         {
             var parameter = Add(new Parameter(field.Type, fieldType.ToDisplayString(MatchTypeFormat), field.Name, false, fieldType));
+            parameter.ThrowIfNull |= IsDeclaredNonNull(fieldType);
             assignments.Add(new Models.MemberAssignment { Member = field.Name, Parameter = parameter.Name });
         }
 
-        var baseParameters = GetBaseParameters(type.BaseType, depth + 1, ct);
+        // Add copies a base parameter without its ThrowIfNull: the base guards what it receives, not this type.
+        var baseParameters = GetBaseParameters(type.BaseType, type.ContainingAssembly, depth + 1, ct);
         // Each base slot gets the parameter of its type, in the base constructor's order: never swapped.
         var baseArguments = baseParameters.Select(p => Add(p).Name).ToList();
 
@@ -483,7 +513,11 @@ public class InjectSourceGenerator : IncrementalGenerator
     }
 
     /// <summary>The parameters of the constructor <paramref name="baseType"/> is constructed through.</summary>
-    private static List<Parameter> GetBaseParameters(INamedTypeSymbol? baseType, int depth, CancellationToken ct)
+    /// <param name="within">
+    /// The assembly of the type calling <c>base(...)</c>. Every such type is in source (a generated forwarding
+    /// constructor included), so it is always the compilation's assembly.
+    /// </param>
+    private static List<Parameter> GetBaseParameters(INamedTypeSymbol? baseType, IAssemblySymbol within, int depth, CancellationToken ct)
     {
         if (baseType is null || depth > 32
             || baseType.SpecialType is SpecialType.System_Object or SpecialType.System_ValueType
@@ -504,14 +538,16 @@ public class InjectSourceGenerator : IncrementalGenerator
                 return ComputeParameters(baseType, members, depth, ct).Parameters;
         }
 
+        // Parameterless constructors take part: a current one beats an obsolete parameterized one (#222).
         var constructor = baseType.InstanceConstructors
-            .Where(c => c.DeclaredAccessibility != Accessibility.Private && c.Parameters.Length > 0)
+            .Where(c => IsCallableFrom(c, within))
             // A record's copy constructor is not a way to construct a derived instance.
             .Where(c => !(c.Parameters.Length == 1 && SymbolEqualityComparer.Default.Equals(c.Parameters[0].Type, baseType)))
-            .OrderByDescending(c => c.Parameters.Length)
+            .OrderBy(ConstructorRank)
+            .ThenByDescending(c => c.Parameters.Length)
             .FirstOrDefault();
 
-        if (constructor is not null)
+        if (constructor is { Parameters.Length: > 0 })
         {
             return constructor.Parameters
                 .Select(p => new Parameter(
@@ -524,8 +560,45 @@ public class InjectSourceGenerator : IncrementalGenerator
                 .ToList();
         }
 
-        // A base in source without dependencies of its own gets a constructor forwarding its own base's.
-        return generatesConstructor ? GetBaseParameters(baseType.BaseType, depth + 1, ct) : [];
+        // No constructor, or the best one is parameterless. A base in source without dependencies of its own gets a
+        // constructor forwarding its own base's, which its symbol cannot show yet (its implicit or explicit
+        // parameterless constructor is what wins here); any other base is called as base().
+        return generatesConstructor ? GetBaseParameters(baseType.BaseType, within, depth + 1, ct) : [];
+    }
+
+    /// <summary>
+    /// Whether a constructor of a base class can be called from a derived class in <paramref name="within"/>.
+    /// <c>internal</c> and <c>private protected</c> need the base's assembly to be that one or to grant it access;
+    /// calling one that does not is CS0122.
+    /// </summary>
+    private static bool IsCallableFrom(IMethodSymbol constructor, IAssemblySymbol within) => constructor.DeclaredAccessibility switch
+    {
+        Accessibility.Public or Accessibility.Protected or Accessibility.ProtectedOrInternal => true,
+        Accessibility.Internal or Accessibility.ProtectedAndInternal =>
+            SymbolEqualityComparer.Default.Equals(constructor.ContainingAssembly, within)
+            || constructor.ContainingAssembly.GivesAccessTo(within),
+        _ => false,
+    };
+
+    /// <summary>
+    /// The order base constructors are tried in, lower first (#222). A callable constructor is never removed, only
+    /// lowered, so a base whose constructors are all obsolete is still forwarded (a warning, as in hand-written code)
+    /// rather than left with nothing to call.
+    /// <list type="number">
+    /// <item><c>[Obsolete(..., error: true)]</c> last: calling it does not compile (CS0619).</item>
+    /// <item><c>[ActivatorUtilitiesConstructor]</c> first: the library's constructor for DI. Forwarding another one
+    /// may need services DI cannot resolve, which fails at run time; a CS0618 warning is the cheaper failure.</item>
+    /// <item><c>[Obsolete]</c> last among the rest (CS0618).</item>
+    /// </list>
+    /// The longest constructor wins within a rank; a tie keeps declaration order.
+    /// </summary>
+    private static int ConstructorRank(IMethodSymbol constructor)
+    {
+        var obsolete = constructor.FindAttribute(ObsoleteAttributeName);
+        var isError = obsolete is { ConstructorArguments.Length: > 1 } && obsolete.ConstructorArguments[1].Value is true;
+        var isMarkedForDI = constructor.HasAttribute(ActivatorUtilitiesConstructorAttributeName);
+
+        return (isError ? 4 : 0) + (isMarkedForDI ? 0 : 2) + (obsolete is not null && !isError ? 1 : 0);
     }
 
     /// <summary>
