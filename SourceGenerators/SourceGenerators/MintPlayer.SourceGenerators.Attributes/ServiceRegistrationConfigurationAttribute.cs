@@ -23,4 +23,12 @@ public class ServiceRegistrationConfigurationAttribute : Attribute
     /// Gets or sets the default accessibility of the generated extension method.
     /// </summary>
     public EGeneratedAccessibility DefaultAccessibility { get; set; } = EGeneratedAccessibility.Unspecified;
+
+    /// <summary>
+    /// Gets or sets how a <c>[Register]</c> without its own <see cref="RegisterAttribute.Mode"/> is added:
+    /// <see cref="ERegistrationMode.Add"/> (the default) or <see cref="ERegistrationMode.TryAdd"/>, for a project that
+    /// registers defaults an application can replace. <see cref="ERegistrationMode.TryAddEnumerable"/> cannot be a
+    /// default (REGISTER010): a class registered as itself cannot be enumerable.
+    /// </summary>
+    public ERegistrationMode DefaultMode { get; set; } = ERegistrationMode.Unspecified;
 }

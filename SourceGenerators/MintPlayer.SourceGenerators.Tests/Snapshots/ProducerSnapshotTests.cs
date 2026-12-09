@@ -43,6 +43,37 @@ public class ProducerSnapshotTests
             public class Clock : IClock { }
             """], "Demo"));
 
+    /// <summary>
+    /// #225 M11 (D4-D6): every mode and a forward in one method. One statement per registration, fully-qualified calls,
+    /// <c>return services;</c>, and no <c>using</c>.
+    /// </summary>
+    [Fact]
+    public void ServiceRegistrationModes()
+        => Verify(GeneratorHarness.Run("ServiceRegistrationsGenerator", ["""
+            using Microsoft.Extensions.DependencyInjection;
+            using MintPlayer.SourceGenerators.Attributes;
+
+            namespace Demo;
+
+            public interface IGreeter { }
+            public interface IClock { }
+            public interface IHandler { }
+            public interface IMessageBus { }
+
+            [Register(typeof(IGreeter), ServiceLifetime.Scoped)]
+            public class Greeter : IGreeter { }
+
+            [Register(typeof(IClock), ServiceLifetime.Singleton, Mode = ERegistrationMode.TryAdd)]
+            public class Clock : IClock { }
+
+            [Register(typeof(IHandler), ServiceLifetime.Transient, Mode = ERegistrationMode.TryAddEnumerable)]
+            public class AuditHandler : IHandler { }
+
+            [Register(ServiceLifetime.Scoped)]
+            [Register(typeof(IMessageBus), ServiceLifetime.Scoped, Forward = true)]
+            public class MessageBus : IMessageBus { }
+            """], "Demo"));
+
     [Fact]
     public void InjectConstructors()
         => Verify(GeneratorHarness.Run("InjectSourceGenerator", ["""

@@ -24,4 +24,11 @@ public partial class AssemblyRegistrationConfig
     /// The default accessibility configured via ServiceRegistrationConfigurationAttribute.
     /// </summary>
     public EGeneratedAccessibility DefaultAccessibility { get; set; } = EGeneratedAccessibility.Unspecified;
+
+    /// <summary>
+    /// The default mode configured via ServiceRegistrationConfigurationAttribute: <see cref="ERegistrationMode.Add"/>,
+    /// <see cref="ERegistrationMode.TryAdd"/> or <see cref="ERegistrationMode.Unspecified"/>. Any other value was reported
+    /// as REGISTER010 and is stored as <see cref="ERegistrationMode.Unspecified"/>.
+    /// </summary>
+    public ERegistrationMode DefaultMode { get; set; } = ERegistrationMode.Unspecified;
 }

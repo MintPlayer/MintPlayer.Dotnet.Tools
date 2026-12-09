@@ -48,18 +48,21 @@ The generated method name follows this precedence:
 
 ### Assembly-Level Configuration
 
-You can configure the default method name and accessibility at the assembly level:
+You can configure the default method name, accessibility and [registration mode](#registration-modes) at the assembly
+level:
 
 ```csharp
 using MintPlayer.SourceGenerators.Attributes;
 
 [assembly: ServiceRegistrationConfiguration(
     DefaultMethodName = "MyServices",
-    DefaultAccessibility = EGeneratedAccessibility.Internal
+    DefaultAccessibility = EGeneratedAccessibility.Internal,
+    DefaultMode = ERegistrationMode.TryAdd
 )]
 ```
 
-This will generate `AddMyServices()` as an `internal` method for all services without an explicit method hint.
+This will generate `AddMyServices()` as an `internal` method for all services without an explicit method hint, and
+register every service without an explicit `Mode` with TryAdd.
 
 ### Explicit Method Hints
 
@@ -95,16 +98,89 @@ using MintPlayer.SourceGenerators.Attributes;
 [assembly: Register(typeof(IExternalService), typeof(ExternalServiceImpl), ServiceLifetime.Scoped)]
 ```
 
-This generates:
+This generates (shortened: the generated code writes every type and every call fully qualified, with `global::`, so an
+extension method of your own with the same name can never capture a call):
 
 ```csharp
 public static IServiceCollection AddMyAssembly(this IServiceCollection services)
 {
-    return services
-        .AddSingleton<ThirdPartyClass>()
-        .AddScoped<IExternalService, ExternalServiceImpl>();
+    ServiceCollectionServiceExtensions.AddSingleton<ThirdPartyClass>(services);
+    ServiceCollectionServiceExtensions.AddScoped<IExternalService, ExternalServiceImpl>(services);
+    return services;
 }
 ```
+
+### Registration modes
+
+By default, `[Register]` adds a registration (`AddScoped<IService, Impl>()`). `Mode` chooses another way to add it:
+
+| `Mode` | Generated call | Use it for |
+|---|---|---|
+| `Add` (default) | `AddScoped<IService, Impl>(services)` | an application's own services |
+| `TryAdd` | `TryAddScoped<IService, Impl>(services)` | a library's default that the application can replace, before or after calling the generated method |
+| `TryAddEnumerable` | `TryAddEnumerable(services, ServiceDescriptor.Scoped<IService, Impl>())` | one implementation among several (handlers, hosted services), added once however often the method runs |
+
+```csharp
+[Register(typeof(IMailSender), ServiceLifetime.Scoped, Mode = ERegistrationMode.TryAdd)]
+internal class SmtpMailSender : IMailSender { }
+
+[Register(typeof(IHandler), ServiceLifetime.Scoped, Mode = ERegistrationMode.TryAddEnumerable)]
+internal class AuditHandler : IHandler { }
+
+[Register(typeof(IHostedService), ServiceLifetime.Singleton, Mode = ERegistrationMode.TryAddEnumerable)]
+internal class Sweeper : IHostedService { … }
+```
+
+A hosted service registered with `TryAddEnumerable` is exactly what `AddHostedService<Sweeper>()` registers, so the two
+de-duplicate against each other.
+
+`[assembly: ServiceRegistrationConfiguration(DefaultMode = ERegistrationMode.TryAdd)]` makes TryAdd the default for
+every `[Register]` without a `Mode`; `Mode = ERegistrationMode.Add` on a registration overrides it. `TryAddEnumerable`
+cannot be the default (REGISTER010): it needs a service type other than the class (REGISTER006).
+
+Under `TryAddEnumerable`, a `[RegisterFactory]` must return the class, typed as the class: the container tells the
+implementations apart by that type. A factory that returns the service type is left out of that registration
+(REGISTER011), and a code fix changes its return type.
+
+A TryAdd only applies when nothing registered the service type before it. Within one generated method the generator
+can see that, and reports a TryAdd that never takes effect (REGISTER012); to keep several implementations of a service,
+use `TryAddEnumerable`.
+
+### Forwarding
+
+`Forward = true` registers a service type that resolves the class's **own** registration, so every forwarded service
+type gets the same instance (one per scope for a scoped class):
+
+```csharp
+[Register(ServiceLifetime.Scoped)]
+[Register(typeof(IMessageBus), ServiceLifetime.Scoped, Forward = true)]
+[Register(typeof(IMessageOutbox), ServiceLifetime.Scoped, Forward = true)]
+internal class MessageBus : IMessageBus, IMessageOutbox { }
+```
+
+```csharp
+// shortened: the generated code writes these with global::
+ServiceCollectionServiceExtensions.AddScoped<MessageBus>(services);
+ServiceCollectionServiceExtensions.AddScoped<IMessageBus, MessageBus>(services, sp => ServiceProviderServiceExtensions.GetRequiredService<MessageBus>(sp));
+ServiceCollectionServiceExtensions.AddScoped<IMessageOutbox, MessageBus>(services, sp => ServiceProviderServiceExtensions.GetRequiredService<MessageBus>(sp));
+```
+
+Without `Forward`, each of the three would create its own `MessageBus`. The rules:
+
+- The class must also be registered as itself, in the same generated method (REGISTER008). `Forward` cannot be on that
+  self-registration (REGISTER007).
+- A forward has its target's lifetime (REGISTER009, and the forward is not emitted). A scoped forward of a singleton
+  disposes the singleton when the scope ends; a singleton forward of a scoped class keeps one scope's instance for the
+  whole application, or throws under scope validation.
+- `Mode` applies to the forward itself, so a TryAdd self-registration can have a `TryAddEnumerable` forward to
+  `IHostedService`. The class's `[RegisterFactory]` serves its self-registration, and the forward resolves what it made.
+
+### Registration order
+
+The generated method registers class-level `[Register]`s first, in the order the compiler sees the source files and,
+within a class, in attribute order; then the assembly-level ones, in attribute order. The order matters for TryAdd,
+where the first registration of a service type wins, and for `GetServices<T>()`, which returns the implementations in
+registration order.
 
 ### Registration Patterns Summary
 
@@ -112,8 +188,13 @@ public static IServiceCollection AddMyAssembly(this IServiceCollection services)
 |---------|--------|---------|
 | Self-registration | Class | `[Register(ServiceLifetime.Scoped)]` |
 | Interface registration | Class | `[Register(typeof(IService), ServiceLifetime.Scoped)]` |
+| Replaceable default | Class | `[Register(typeof(IService), ServiceLifetime.Scoped, Mode = ERegistrationMode.TryAdd)]` |
+| One of several implementations | Class | `[Register(typeof(IHandler), ServiceLifetime.Scoped, Mode = ERegistrationMode.TryAddEnumerable)]` |
+| Forward to the class's own instance | Class | `[Register(typeof(IService), ServiceLifetime.Scoped, Forward = true)]` |
 | Third-party self-registration | Assembly | `[assembly: Register(typeof(Impl), ServiceLifetime.Scoped)]` |
 | Third-party interface registration | Assembly | `[assembly: Register(typeof(IService), typeof(Impl), ServiceLifetime.Scoped)]` |
+
+`Mode` and `Forward` work at the assembly level too.
 
 `[Register]` works on records as well as classes. An open generic service on a non-generic class registers the
 interface the class implements: `[Register(typeof(IRepository<>), ServiceLifetime.Scoped)]` on
@@ -128,6 +209,13 @@ interface the class implements: `[Register(typeof(IRepository<>), ServiceLifetim
 | REGISTER003 | Error | The type (or a type it is nested in) is not accessible from the generated registration method |
 | REGISTER004 | Error | The lifetime is not a defined `ServiceLifetime` value |
 | REGISTER005 | Error | The service type cannot be expressed in the generated registration (an open generic service the class implements more than once, or one that uses a type parameter of a containing type) |
+| REGISTER006 | Error | `Mode = TryAddEnumerable` on a self-registration: .NET throws for it. Not emitted |
+| REGISTER007 | Error | `Forward = true` on a self-registration: it would resolve itself. Not emitted |
+| REGISTER008 | Warning | A forward without a self-registration of its class in the same generated method |
+| REGISTER009 | Error | A forward whose lifetime differs from its target's. Not emitted |
+| REGISTER010 | Error | An undefined `Mode` or `DefaultMode` value, or `DefaultMode = TryAddEnumerable`. The default mode is used |
+| REGISTER011 | Warning | Under `TryAddEnumerable`, a `[RegisterFactory]` that returns the service type instead of the class. Left out of that registration; a code fix makes it return the class |
+| REGISTER012 | Warning | A TryAdd that never takes effect: an earlier registration in the same generated method already registers the service type |
 
 ## Dependency Injection
 
