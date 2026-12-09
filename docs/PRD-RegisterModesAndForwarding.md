@@ -12,6 +12,29 @@
 >
 > Decisions locked in a design grill the same day (see "Decisions").
 
+## Status (kept current during implementation; read this first after a context reset)
+
+| Milestone | State | Notes |
+|---|---|---|
+| M1 Spikes / RED tests | done | 52 cases: 12 green, 40 red, each for the stated reason (S1). Green: S2a, S2bcd, O1-O3 (S4), M12, X7a, X14, and M8 (the mode is ignored, so a record registers with Add). Red X15 confirms F13. S3 compiled. |
+| M2 Model and discovery | in progress | |
+| M3 Producer | todo | |
+| M4 Cross-registration checks | todo | |
+| M5 Code fix | todo | |
+| M6 Docs, `coverage.yml`, full run, PR | todo | |
+
+Implementation notes (decided while building; they refine the requirements):
+
+- **N1 (R5).** Every registration *site* carries its attribute's `LocationKey`: `RegistrationSet` holds
+  `RegistrationSite { Registration, Location }`. Only the cross-check pipeline sees the sites. The producer's input is
+  `Sites.Select(s => s.Registration)`, which has no location, so an edit that moves a class down leaves the source
+  output cached (`ReportDiagnosticsIncrementalityTests.AReporterWithNothingToReport_RunsNoOutputStepAfterAnEdit`).
+- **N2.** "Same generated method" means the same *resolved* method name (hint > `DefaultMethodName` > assembly name),
+  plus, for generic registrations, the same arity and constraint signature. The producer and the checks share one
+  resolver. REGISTER009's forwards are dropped by the producer through the same shared analysis.
+- **N3.** REGISTER012 counts every earlier registration of the service type in the method, TryAddEnumerable included:
+  a `TryAddEnumerable` descriptor registers the service type, so a later TryAdd of it is dead too.
+
 ## Overview
 
 Today `[Register]` emits `services.Add{Lifetime}<…>()` and nothing else. The issue asks for three more kinds of
@@ -208,6 +231,13 @@ is on major 13 (CliGenerator 13.1.2 / Attributes 13.0.2, Mapper 13.1.0 / 13.0.1,
 13.0.1, SourceGenerators.Attributes 13.1.2, Tools 13.0.1, ValueComparers.NewtonsoftJson 13.0.1). The two packages this
 PR changes are depended on only by the tools `MintPlayer.SlnLaunch` and `MintPlayer.Solve`, which are in no group.
 
+### F13: a hint equal to `DefaultMethodName` gives two methods of one name (found in M1, X15)
+
+The producer groups registrations by their raw `MethodNameHint` and resolves each group's name afterwards. A
+`[Register(…, "Demo")]` and a `[Register(…)]` under `[assembly: ServiceRegistrationConfiguration(DefaultMethodName =
+"Demo")]` land in two groups that both resolve to `AddDemo`: CS0111 in the generated file. 14.0.0 already has this bug.
+The fix is N2: group by the resolved name.
+
 ## Decisions (design grill, 2026-12-09)
 
 | # | Decision |
@@ -314,9 +344,9 @@ Assembly config gains `DefaultMode`. Only enums and bools: `Guards/PipelineModel
 writes a registration statement, so the two methods can't drift apart (today they duplicate the `Add` logic).
 
 **R5: Cross-registration checks.** REGISTER008, REGISTER009 and REGISTER012 run **after `Collect`**, over the
-registrations of each resolved method (D7, D15). Method names and modes are resolved only there. A forward or
-non-`Add` registration carries a `LocationKey` for these checks; a plain `Add` doesn't, so that the existing caching is
-unchanged (S5 measures it).
+registrations of each resolved method (D7, D15). Method names and modes are resolved only there. Every registration
+site carries its `LocationKey` for these checks, but the producer's input stays location-free (N1), so the existing
+caching is unchanged (S5 measures it).
 
 **R6: Rules.** Descriptors REGISTER006-012 in `ServiceRegistrationsGenerator.Rules.cs`: `static readonly`, one per id,
 with the varying part in the arguments (`SourceGenerators/CLAUDE.md`).
@@ -355,6 +385,19 @@ descriptor assertions at run time wherever the test is really about the registra
 | S4 | Is the emitted order syntax-tree order, and does it survive incremental runs? | O1-O3: swap the trees; `RunKeystroke` on the first tree; add a tree at the front. | D11's wording. If the order is not stable across incremental runs, stop and ask. |
 | S5 | What do the post-`Collect` checks (R5) cost incrementally? | `RunKeystroke`. An edit to the partial part that holds the self-registration updates the forward's REGISTER008 (F6, X7). An unrelated edit above a forwarded class re-runs only the checks, not the source output. An edit above a plain `Add` class re-runs nothing. | R5's `LocationKey` rule; whether to narrow which registrations carry one. |
 | ~~S6~~ | ~~`[RegisterFactory]` under TryAddEnumerable~~ | Settled in the grill: D14 (F11). Its cases are X8-X10. | — |
+
+**Spike results (M1, 2026-12-09).**
+
+- **S1 confirmed.** Every red case fails because Add is emitted or no diagnostic exists. M4 registers the hosted
+  service twice (application last) or three times (application first). F4, F6 and F8 resolve a second instance
+  through the interface.
+- **S2 green** against DI 11.0.0. The facts are pinned as `S2a_…` and `S2bcd_…` in `ServiceRegistrationsForwardTests`.
+- **S3 compiled.** The M11 snapshot plus every other row of the emission table, generics included, was built as a
+  `netstandard2.0` project with `LangVersion 8.0` against DI Abstractions 2.1.0 and Hosting Abstractions 2.1.0. The
+  build had no errors and no warnings.
+- **S4 green.** Syntax-tree order holds, class-level registrations come before assembly-level ones, and a keystroke
+  or a tree added in front gives the same text as a fresh run (O1-O3). D11 stands as worded.
+- **S5** is measured after M4, when the checks exist. X7a is green now only because nothing carries a location yet.
 
 ## Test cases
 
@@ -409,6 +452,7 @@ method on a `ServiceCollection` (twice where it matters), and assert on the desc
 | X12 | `DefaultMode = TryAdd`, two plain `[Register(typeof(IHandler), Scoped)]` | REGISTER012, with the TryAddEnumerable hint |
 | X13 | Add then TryAdd of one service in one method; a TryAdd forward after an Add of its service | REGISTER012, both |
 | X14 | The same two TryAdds in two different method hints; TryAddEnumerable after an Add of the same service | no REGISTER012 |
+| X15 | Hint `"Demo"` on one class, no hint on another, `DefaultMethodName = "Demo"` | one `AddDemo`; compiles (F13) |
 
 ### `Generators/ServiceRegistrationsOrderTests.cs`
 
@@ -428,7 +472,8 @@ Run the full suite once, at the end.
 1. **M1 Spikes.** Add R1 (attribute surface only). Write M1-M12, F1-F8, X1-X14 and O1-O3, plus S2 as a test. Run S3 as
    a probe. Commit with the red/green tally in this table, and adjust D11 to what S4 found.
 2. **M2 Model and discovery.** R2, R3, R6; X1, X2, X6 and X8 green.
-3. **M3 Producer.** R4, R8; M*, F1-F5, F7, F8 and O* green; the snapshot reviewed and accepted.
+3. **M3 Producer.** R4, R8, and grouping by the resolved name (N2, F13); M*, F1-F5, F7, F8, O* and X15 green; the
+   snapshot reviewed and accepted.
 4. **M4 Cross-registration checks.** R5; X3-X5, X7, X11-X14 and F6 green; S5's measurements recorded.
 5. **M5 Code fix.** R7; X9, X10 green.
 6. **M6 Docs and release.** R9, including the `coverage.yml` groups. Full `MintPlayer.SourceGenerators.Tests` run.
