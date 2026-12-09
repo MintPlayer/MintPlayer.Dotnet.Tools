@@ -1,12 +1,16 @@
 # PRD: `[Register]` modes (TryAdd, TryAddEnumerable) and forwarded registrations (#225)
 
 > Issue: [#225](https://github.com/MintPlayer/MintPlayer.Dotnet.Tools/issues/225) · Branch `feat/225-register-modes` ·
-> One pull request. Target: **MintPlayer.SourceGenerators 14.1.0** and **MintPlayer.SourceGenerators.Attributes 13.2.0**
-> (the versions the engine is expected to compute; no manual tag). Investigated 2026-12-09: three read-only
-> investigations (generator internals at `5b2ada0`; the DI API in every cached
-> `Microsoft.Extensions.DependencyInjection.Abstractions` from 2.1.0 to 11.0.0; MintPlayer.Spark's registrations at
-> `f06e39420`), plus two reflection probes against the 2.1.0 assembly. The decisions below are **proposed**. A design
-> grill confirms them before M2. The owner set D5 on 2026-12-09; D6 follows from D5 and F2.
+> One pull request. Target: **MintPlayer.SourceGenerators 14.1.0** and **MintPlayer.SourceGenerators.Attributes 14.1.0**,
+> one lockstep group per generator/Attributes pair (D12). Investigated 2026-12-09:
+> - three read-only investigations: the generator internals at `5b2ada0`; the DI API in every cached
+>   `Microsoft.Extensions.DependencyInjection.Abstractions` from 2.1.0 to 11.0.0; MintPlayer.Spark's registrations at
+>   `f06e39420`;
+> - two reflection probes against the 2.1.0 assembly;
+> - two run-time probes against DI 11.0.0 (F10, F11);
+> - a reading of the versioning engine (F12).
+>
+> Decisions locked in a design grill the same day (see "Decisions").
 
 ## Overview
 
@@ -21,9 +25,13 @@ registration that libraries need all the time, so that they too can be declared 
 
 It also asks that the registration order be documented.
 
-The shape: two named properties per attribute, `Mode = ERegistrationMode.TryAdd | TryAddEnumerable` and
-`Forward = true`, an assembly default `[assembly: ServiceRegistrationConfiguration(DefaultMode = ERegistrationMode.TryAdd)]`,
-and five new diagnostics for the cases .NET would only reject at run time.
+The shape:
+- two named properties per attribute, `Mode = ERegistrationMode.TryAdd | TryAddEnumerable` and `Forward = true`;
+- an assembly default, `[assembly: ServiceRegistrationConfiguration(DefaultMode = ERegistrationMode.TryAdd)]`;
+- seven new diagnostics for what .NET would only reject at run time, or silently get wrong;
+- a code fix for one of them.
+
+The release also makes each generator move in lockstep with its Attributes package.
 
 ## Findings
 
@@ -105,6 +113,10 @@ is therefore exactly `AddHostedService<T>()`, and de-duplicates against it. The 
   converts to by reference (`IsUsableFactoryReturn`, `:447`). A factory that fits no registration is skipped without a
   diagnostic.
 - Diagnostics REGISTER001-005 are in `ServiceRegistrationsGenerator.Rules.cs`. **REGISTER006 is the next free id.**
+- **A code fix can fix a diagnostic the generator reports.** IMPLINTF001 is reported by
+  `ImplementInterfaceSourceGenerator.Rules.cs:8` and fixed by `MakePartialCodeFixProvider`
+  (`Diagnostics/ImplementInterfaceCodeFixes.cs:13`). The harness applies fixes (`GeneratorHarness.cs:495`, tests in
+  `Diagnostics/CodeFixTests.cs`).
 
 ### F7: order
 
@@ -124,8 +136,11 @@ one service type, the first one wins.
 | Forwards | 22 | **21** | Every forward has the same lifetime as its target: 4 TryAdd→TryAdd, 10 Add→Add, 2 onto a hand-written factory target, 2 onto a target that another helper registers, 4 into `AddHostedService`. |
 
 `[Register]` is used 193 times today, always as `(typeof(I), Lifetime)` or `(Lifetime)`, with no hint, together with 8
-`ServiceRegistrationConfiguration`s. No forward target carries `[Register]` yet. What stays hand-written whatever this
-issue does:
+`ServiceRegistrationConfiguration`s.
+
+Most Spark libraries mix the two verbs. Authorization has 18 TryAdd and 14 Add; MintPlayer.Spark has 6 TryAdd, 89 Add
+and 67 `[Register]`. Only a few are TryAdd-only, such as Moderation (11 to 0), Contributions, SoftDelete, Logging and
+History. No forward target carries `[Register]` yet. What stays hand-written whatever this issue does:
 
 - about 80 `Add*` factories and instances;
 - `Configure<`, `AddOptions<` and `AddHttpClient`;
@@ -145,22 +160,73 @@ issue does:
 - `EmitAndLoad.GetGeneratedMethod`;
 - a run-time example: `Runtime/GeneratedCodeBehaviourTests.cs:93-111`.
 
-## Decisions (proposed; D5 set by the owner)
+### F10: a forward with another lifetime than its target is a bug in both directions (probe, DI 11.0.0)
+
+An `IDisposable` class, registered as itself and forwarded under `IBus`:
+
+| Probe | Result |
+|---|---|
+| P1: singleton target, forwarded as **scoped** | **The singleton is disposed when the scope ends** |
+| P2: singleton target, forwarded as **transient** | **The singleton is disposed when the scope ends** |
+| P3: scoped target, forwarded as scoped | disposed once |
+| P4: scoped target forwarded as singleton, with `ValidateScopes` | `InvalidOperationException: Cannot resolve scoped service 'Bus' from root provider.` |
+| P5: the same without validation | one scoped instance shared across every scope |
+
+The container disposes whatever a scoped or transient factory returns, even an object it registered elsewhere as a
+singleton. A shorter forward disposes the target under its other users. A longer forward keeps a short-lived instance
+alive.
+
+### F11: a factory registers one instance; an array is never the answer (probe, DI 11.0.0)
+
+- **E1.** Two `IHandler`s added with `TryAddEnumerable`, plus `AddScoped<IEnumerable<IHandler>>(sp => new IHandler[] {…})`:
+  `GetServices<IHandler>()` returns only the array's two items. A registered `IEnumerable<T>` replaces the list the
+  container composes from the separate registrations.
+- **E2.** `TryAddEnumerable(ServiceDescriptor.Scoped<IHandler[]>(factory))` throws the F4 `ArgumentException`.
+
+A `[RegisterFactory]` under TryAddEnumerable therefore creates one instance of its class, typed as the class.
+
+### F12: lockstep groups in the versioning engine
+
+From MintPlayer.Spark's `docs/code-coverage/versioning.md`, D13 of `docs/coverage_package_versioning_PRD.md`, and
+`apps/CodeCoverage/CodeCoverage.Versioning/Releases/ReleasePlanner.cs`:
+
+- **How a group works.** `versioning.groups` in `coverage.yml` lists the members. When one member releases, every
+  member releases at the group's highest computed version (l.155-176), and each keeps its own tag.
+- **Different majors block the release.** If the released members compute different majors, the group is refused:
+  none of its members is released, and the versioning step fails (l.160-165, 200-203).
+- **Hand tags count as fixed versions.** A tag pushed by hand on HEAD is read as the version (l.205-210), and it takes
+  part in that majors check. Only a hand tag raises a free package's major.
+- **An anchor can't align the pair.** `versioning.packages.<id>.anchor` takes the major from one of the package's own
+  resolved dependencies (`AnchorOf`, l.405-416). The Attributes package doesn't depend on its generator; the
+  dependency runs the other way.
+- **Members match by wildcard** (`PathGlob.Segment`, l.10). `MintPlayer.SourceGenerators.*` would also match
+  `MintPlayer.SourceGenerators.TestHarness`, which is tagged on its own line (v11.0.0).
+
+This repository's `coverage.yml` has no group, although `SourceGenerators/CHANGELOG.md:3` says every package under
+`SourceGenerators/` is "versioned in lockstep". Latest tags: `MintPlayer.SourceGenerators` 14.0.0; every other package
+is on major 13 (CliGenerator 13.1.2 / Attributes 13.0.2, Mapper 13.1.0 / 13.0.1, ValueComparerGenerator 13.1.0 /
+13.0.1, SourceGenerators.Attributes 13.1.2, Tools 13.0.1, ValueComparers.NewtonsoftJson 13.0.1). The two packages this
+PR changes are depended on only by the tools `MintPlayer.SlnLaunch` and `MintPlayer.Solve`, which are in no group.
+
+## Decisions (design grill, 2026-12-09)
 
 | # | Decision |
 |---|---|
-| D1 | **Shape: two named properties per attribute.** `Mode` (`ERegistrationMode`) and `Forward` (`bool`) on `RegisterAttribute`. One attribute is one emitted registration, as today. Considered and rejected: a list on the self-registration (`Forwards = new[] { typeof(IMessageBus) }`). It rules out D7 and D8 by construction, but it cannot express a forward whose mode differs from its target's (Spark's 4 hosted-service forwards: target TryAdd, forward TryAddEnumerable), nor a forward onto a hand-written target. |
+| D1 | **Shape: two named properties per attribute.** `Mode` (`ERegistrationMode`) and `Forward` (`bool`) on `RegisterAttribute`. One attribute is one emitted registration, as today. Rejected: a list on the self-registration (`ForwardAs = new[] { typeof(IMessageBus) }`). It cannot express a forward whose mode differs from its target's (Spark's hosted-service forwards: target TryAdd, forward TryAddEnumerable), nor a forward onto a hand-written target. Also rejected: a separate `[RegisterForward]` attribute that takes the target's lifetime. It adds an attribute and saves only one diagnostic. |
 | D2 | **`ERegistrationMode { Unspecified = 0, Add, TryAdd, TryAddEnumerable }`**, named like `EGeneratedAccessibility`. `Unspecified` takes the assembly's `DefaultMode`, and `Add` when there is none. Existing code is untouched. |
-| D3 | **Assembly default.** `ServiceRegistrationConfigurationAttribute.DefaultMode` takes `Add` or `TryAdd`. It is resolved in the producer, next to the method name and accessibility. `TryAddEnumerable` as a default would make every self-registration an error, so it is REGISTER010. An explicit `Mode = Add` overrides a `TryAdd` default. |
-| D4 | **Emission** (table below). A forward never receives `[RegisterFactory]` factories: its factory is the `GetRequiredService` lambda. The class's other registrations keep them, so the forward resolves the factory-made instance. Several factories under TryAdd emit several TryAdds, and only the first takes effect, as in hand-written code. |
-| D5 | **Every call is fully qualified** (owner, 2026-12-09): `global::…ServiceCollectionServiceExtensions.AddScoped<…>(services)`, `global::…Extensions.ServiceCollectionDescriptorExtensions.TryAddScoped<…>(services)`, `global::…ServiceDescriptor.Scoped<…>()` and `global::…ServiceProviderServiceExtensions.GetRequiredService<C>(sp)`. Existing `Add` calls included. A consumer's own `AddScoped`/`TryAddScoped` extension in its root namespace can no longer capture a call. The `using Microsoft.Extensions.DependencyInjection;` line goes. |
-| D6 | **Statement form, no chaining helpers** (follows from D5). The body is one statement per registration, then `return services;`, in every generated method, Add-only ones included: one form. A static call cannot chain anyway, and `TryAdd*` returns `void` (F2). Considered and rejected: generated `TryAdd…` helpers that return `IServiceCollection`. Callers would gain nothing, since the generated `Add…()` method still returns `IServiceCollection` and still chains. The generated class would gain members that can collide. The registrations and their order do not change, so this is not a breaking change, only snapshot churn (F9). Lambdas are not `static` (C# 9); the output's floor stays C# 8. |
-| D7 | **REGISTER008 (warning): a forward without its target.** A `Forward = true` registration needs a non-forward self-registration of the same class (any mode) in the **same generated method**. A target in another method only works when both methods are called. It is a warning, not an error: 4 of Spark's 21 forwards target a hand-written registration. Those keep the forward hand-written or suppress the warning. Reported at the forward's attribute. Where the check runs is S5. |
-| D8 | **REGISTER009 (warning): a forward whose lifetime differs from its target's.** For example a scoped instance forwarded as a singleton: a captive dependency, or with scope validation a run-time throw. A warning, because a singleton forwarded as scoped is harmless. Spark has no mismatch. |
-| D9 | **Errors for what .NET rejects at run time.** REGISTER006: `Mode = TryAddEnumerable` on a self-registration (F4, `ArgumentException`). REGISTER007: `Forward = true` on a self-registration (it resolves itself: endless recursion). Neither registration is emitted. REGISTER010: an undefined `Mode` or `DefaultMode` value (a cast, like REGISTER004 for lifetimes), or `DefaultMode = TryAddEnumerable` (D3). The registration falls back to the default; the configuration is ignored. |
+| D3 | **A per-project default.** `ServiceRegistrationConfigurationAttribute.DefaultMode` takes `Add` or `TryAdd`. It is resolved in the producer, next to the method name and accessibility. An explicit `Mode = Add` overrides a `TryAdd` default. `TryAddEnumerable` as a default would make every self-registration an error, so it is REGISTER010. Rejected: a default per method name hint; no project mixes modes per method. Accepted trap: in a `DefaultMode = TryAdd` project, a plain `[Register]` means TryAdd without saying so on the class. |
+| D4 | **Emission** (table below). A forward never receives `[RegisterFactory]` factories: its factory is the `GetRequiredService` lambda. The class's other registrations keep them, so the forward resolves the factory-made instance. Several factories under TryAdd emit several TryAdds; only the first takes effect, as in hand-written code, and REGISTER012 reports the rest. |
+| D5 | **Every call is fully qualified** (owner). `global::…ServiceCollectionServiceExtensions.AddScoped<…>(services)`, `global::…Extensions.ServiceCollectionDescriptorExtensions.TryAddScoped<…>(services)`, `global::…ServiceDescriptor.Scoped<…>()` and `global::…ServiceProviderServiceExtensions.GetRequiredService<C>(sp)`, existing `Add` calls included. A consumer's own `AddScoped`/`TryAddScoped` extension in its root namespace can no longer capture a call. The `using Microsoft.Extensions.DependencyInjection;` line goes. |
+| D6 | **Statement form, no chaining helpers.** The body is one statement per registration, then `return services;`, in every generated method, Add-only ones included. A static call cannot chain, and `TryAdd*` returns `void` (F2). Rejected: generated `TryAdd…` helpers that return `IServiceCollection`. Callers gain nothing, since the generated `Add…()` method still returns `IServiceCollection` and still chains, and the generated class gains members that can collide. The registrations and their order don't change, so this isn't a breaking change, only snapshot churn (F9). Lambdas are not `static` (C# 9); the output's floor stays C# 8. |
+| D7 | **REGISTER008 (warning): a forward without its target.** A `Forward = true` registration needs a non-forward registration of the same class as itself (any mode) in the **same generated method**. A target in another method only works when both methods are called. The forward is still emitted. A warning, because Spark has forwards onto hand-written targets; those suppress it or stay hand-written. Reported at the forward's attribute. |
+| D8 | **REGISTER009 (error): a forward whose lifetime differs from its target's.** The forward is not emitted. F10 shows both directions fail at run time: a shorter forward disposes its singleton target when a scope ends, and a longer one captures a scoped instance, or throws under scope validation. Matching the lifetimes always fixes it. Accepted trap: a class that isn't `IDisposable`, forwarded shorter, works yet fails the build; and a forward onto a hand-written target can't be checked at all. |
+| D9 | **Errors for what .NET rejects at run time.** REGISTER006: `Mode = TryAddEnumerable` on a self-registration (F4, `ArgumentException`). REGISTER007: `Forward = true` on a self-registration (it resolves itself: endless recursion). Neither registration is emitted. REGISTER010: an undefined `Mode` or `DefaultMode` value (a cast, like REGISTER004 for lifetimes), or `DefaultMode = TryAddEnumerable` (D3). |
 | D10 | **Generic classes** follow the same table inside the generic method (`TryAddScoped<global::IRepo<T>, global::Repo<T>>(services)` and so on). `ServiceDescriptor`'s `TImpl : class, TService` holds for a class that implements its service. |
 | D11 | **Order is not changed, only documented.** Class-level registrations come in syntax-tree order (S4), then assembly-level ones in attribute order; within a class, attribute order. The README says so, and says that among TryAdds the first one wins. |
-| D12 | **Release.** New public API in the Attributes package (enum, `Mode`, `Forward`, `DefaultMode`) and in the generator's public model (`ServiceRegistration` gains fields). The engine computes a minor for both: expected `MintPlayer.SourceGenerators` 14.1.0 and `MintPlayer.SourceGenerators.Attributes` 13.2.0 (a different package id from the withdrawn `MintPlayer.SourceGenerators` 13.2.0). No manual tag. Nothing breaks: `Unspecified` keeps every existing registration an `Add`, and D6 registers the same descriptors in the same order. |
+| D12 | **Release: one lockstep group per generator/Attributes pair** (owner). `coverage.yml` gets four groups, members named explicitly (F12: a wildcard would catch the TestHarness): `MintPlayer.SourceGenerators` + `.Attributes`, `MintPlayer.CliGenerator` + `.Attributes`, `MintPlayer.Mapper` + `.Attributes`, `MintPlayer.ValueComparerGenerator` + `.Attributes`. `MintPlayer.SourceGenerators.Tools` and `MintPlayer.ValueComparers.NewtonsoftJson` stay independent. Only the first group has different majors today (14.0.0 / 13.1.2). This release needs **one hand tag**, `MintPlayer.SourceGenerators.Attributes/v14.1.0`, on the merge commit; an anchor can't replace it (F12). Nothing has to be cancelled. If the tag is there before the `publish-release` run (`dotnet-build-master.yml`) reaches its versioning step, both packages ship at 14.1.0. If the run gets there first, the engine refuses the group: nothing is published and the step fails. Push the tag, then re-run the failed jobs on that commit; the re-run reads the tag. The other three groups align on their next release, within major 13. Rejected: one group for the whole folder (nine major bumps with nothing breaking, and every fix republishes ten packages), and no group (a 14.1 generator next to 13.2 attributes, a number the withdrawn generator 13.2.0 already uses). Nothing breaks for consumers: `Unspecified` keeps every existing registration an `Add`, and D6 registers the same descriptors in the same order. |
+| D13 | **The name is `Forward`** (owner). Its XML doc states it plainly: the service is resolved from this class's own registration, so callers get the same instance under every forwarded service type. The class must also be registered as itself, with the same lifetime (REGISTER008, REGISTER009), and `Forward` cannot be used on that self-registration (REGISTER007). The doc includes the `MessageBus` example. |
+| D14 | **REGISTER011 (warning) plus a code fix: a factory that can't serve a TryAddEnumerable registration.** Under `Mode = TryAddEnumerable` the factory must return the class, typed as the class (F4, F11). A factory that returns only the service type is reported **at its return type**, and the registration is emitted without it. If the factory also serves another registration of the class, it keeps working there. The fix ("Return 'AuditHandler'") rewrites the return type to the class. If the body returns a value typed as the interface, the fix still applies and leaves the resulting CS0266 for the user. Rejected: a silent skip (it swaps the factory for the constructor unseen), an error (wrong when the factory serves another registration), and a cast (a run-time failure). |
+| D15 | **REGISTER012 (warning): a TryAdd that can never take effect.** Within one generated method, a TryAdd of a service type that an earlier registration of that method already registers (Add or TryAdd, forwards included) is reported at its attribute. The message names the earlier registration and suggests `Mode = TryAddEnumerable` for a list. TryAdds in different methods are not reported. With D3, a project that switches to `DefaultMode = TryAdd` would otherwise lose every list registration but the first, silently. Accepted trap: the flagged one is the later in syntax-tree order, so moving a file can move the warning (and change which one wins). |
 
 ### Emission table (D4, D5)
 
@@ -178,12 +244,25 @@ Abbreviations, each `global::Microsoft.Extensions.DependencyInjection.`-qualifie
 | self | `SCSE.AddL<C>(services);` | `SCDE.TryAddL<C>(services);` | REGISTER006 |
 | self + factory | `SCSE.AddL<C>(services, f);` | `SCDE.TryAddL<C>(services, f);` | REGISTER006 |
 | service | `SCSE.AddL<I, C>(services);` | `SCDE.TryAddL<I, C>(services);` | `SCDE.TryAddEnumerable(services, SD.L<I, C>());` |
-| service + factory | `SCSE.AddL<I>(services, f);` | `SCDE.TryAddL<I>(services, f);` | `SCDE.TryAddEnumerable(services, SD.L<I, C>(f));` if `f` returns `C` (S6) |
+| service + factory | `SCSE.AddL<I>(services, f);` | `SCDE.TryAddL<I>(services, f);` | `SCDE.TryAddEnumerable(services, SD.L<I, C>(f));` when `f` returns `C`; otherwise REGISTER011 and the factory is left out (D14) |
 | forward | `SCSE.AddL<I, C>(services, sp => SPSE.GetRequiredService<C>(sp));` | `SCDE.TryAddL<I>(services, sp => SPSE.GetRequiredService<C>(sp));` | `SCDE.TryAddEnumerable(services, SD.L<I, C>(sp => SPSE.GetRequiredService<C>(sp)));` |
 | forward on self | REGISTER007 | REGISTER007 | REGISTER007 |
+| forward, lifetime ≠ target's | REGISTER009 | REGISTER009 | REGISTER009 |
 
 `AddL<I, C>(services, factory)` in Add mode records `C` as the descriptor's implementation type, so tools that inspect
 the collection see the real class. TryAdd has no such overload (F3) and needs none: TryAdd compares service types only.
+
+### Diagnostics
+
+| Id | Severity | When | Emitted? |
+|---|---|---|---|
+| REGISTER006 | Error | `Mode = TryAddEnumerable` on a self-registration | no |
+| REGISTER007 | Error | `Forward = true` on a self-registration | no |
+| REGISTER008 | Warning | a forward with no self-registration of its class in the same generated method | yes |
+| REGISTER009 | Error | a forward whose lifetime differs from its target's | no |
+| REGISTER010 | Error | an undefined `Mode`/`DefaultMode` value, or `DefaultMode = TryAddEnumerable` | with the default mode |
+| REGISTER011 | Warning (code fix) | under TryAddEnumerable, a `[RegisterFactory]` that returns only the service type | yes, without the factory |
+| REGISTER012 | Warning | a TryAdd that an earlier registration in the same generated method makes dead | yes |
 
 ## Goals
 
@@ -194,25 +273,29 @@ the collection see the real class. TryAdd has no such overload (F3) and needs no
   `AddHostedService<T>()`.
 - G3: `MessageBus` with `[Register(Scoped)]` and two `Forward = true` registrations gives one instance per scope under
   all three service types (Spark's `SparkMessagingExtensions.cs:22-24`).
-- G4: whatever .NET would reject only at run time, and the generator can see, is a diagnostic at compile time.
+- G4: whatever .NET would reject at run time, or silently get wrong, and the generator can see, is a diagnostic at
+  compile time.
 - G5: the registration order is documented.
+- G6: each generator and its Attributes package always carry the same version.
 
 ## Non-goals
 
 - Keyed services (one Spark use; needs Abstractions 8.0, F3).
 - Open-generic `typeof(I<>)` registrations, registrations that close over a method's type parameter, instances
   (`TimeProvider.System`), conditional registrations, options. These stay hand-written (F8).
-- A warning for a TryAdd that can never apply (two TryAdds of one service type in one method). It can be filed as an
-  issue.
 - Sorting the registrations (D11).
 - `Replace`, `RemoveAll`.
+- One lockstep group for the whole `SourceGenerators/` folder (D12).
 
 ## Requirements
 
-**R1: Attributes.** `ERegistrationMode` (D2) goes in the Attributes project, with XML docs on every member.
-`RegisterAttribute` gets `public ERegistrationMode Mode { get; set; }` and `public bool Forward { get; set; }`.
-`ServiceRegistrationConfigurationAttribute` gets `public ERegistrationMode DefaultMode { get; set; }`. The XML docs
-state D4's rules: TryAddEnumerable needs a service type, Forward needs a service type and a target.
+**R1: Attributes.**
+- `ERegistrationMode` (D2) goes in the Attributes project, with XML docs on every member.
+- `RegisterAttribute` gets `public ERegistrationMode Mode { get; set; }` and `public bool Forward { get; set; }`.
+- `ServiceRegistrationConfigurationAttribute` gets `public ERegistrationMode DefaultMode { get; set; }`.
+- `Forward`'s XML doc follows D13.
+- `Mode`'s XML doc says that TryAddEnumerable needs a service type other than the class, and that a factory serving it
+  must return the class.
 
 **R2: Model.** `ServiceRegistration` gains `Mode` (as written; `Unspecified` resolved in the producer) and `IsForward`.
 Assembly config gains `DefaultMode`. Only enums and bools: `Guards/PipelineModelGuardTests` needs nothing new.
@@ -223,32 +306,44 @@ Assembly config gains `DefaultMode`. Only enums and bools: `Guards/PipelineModel
   `GetArgument(nameof(RegisterAttribute.Forward), false)`.
 - They report REGISTER006, REGISTER007 and the `Mode` half of REGISTER010.
 - They attach no factories to a forward.
-- `[RegisterFactory]` under `TryAddEnumerable` keeps only factories whose return type converts by reference to `C` (S6).
+- Under `TryAddEnumerable` they keep only factories whose return type converts by reference to `C`, and report
+  REGISTER011 at the return type of each factory left out (D14).
 - The assembly-config provider reads `DefaultMode` and reports the `DefaultMode` half of REGISTER010.
 
 **R4: Producer.** D5 and D6, and the emission table, for the non-generic and the generic methods. One private helper
 writes a registration statement, so the two methods can't drift apart (today they duplicate the `Add` logic).
 
-**R5: Forward checks.** REGISTER008 and REGISTER009 (D7, D8), wherever S5 settles.
+**R5: Cross-registration checks.** REGISTER008, REGISTER009 and REGISTER012 run **after `Collect`**, over the
+registrations of each resolved method (D7, D15). Method names and modes are resolved only there. A forward or
+non-`Add` registration carries a `LocationKey` for these checks; a plain `Add` doesn't, so that the existing caching is
+unchanged (S5 measures it).
 
-**R6: Rules.** Descriptors REGISTER006-010 in `ServiceRegistrationsGenerator.Rules.cs`: `static readonly`, one per id,
+**R6: Rules.** Descriptors REGISTER006-012 in `ServiceRegistrationsGenerator.Rules.cs`: `static readonly`, one per id,
 with the varying part in the arguments (`SourceGenerators/CLAUDE.md`).
 
-**R7: Existing tests.** Rewrite the 18 exact-text assertions (F9) for the new call form, and turn them into
+**R7: Code fix (D14).** A `CodeFixProvider` for REGISTER011 in `Diagnostics/`, next to `ImplementInterfaceCodeFixes.cs`.
+It rewrites the factory's return type to the class, with `WellKnownFixAllProviders.BatchFixer`.
+
+**R8: Existing tests.** Rewrite the 18 exact-text assertions (F9) for the new call form, and turn them into
 descriptor assertions at run time wherever the test is really about the registration. Review and accept the
 `ServiceRegistrations` snapshot.
 
-**R8: Docs and release (D12).**
+**R9: Docs and release (D12).**
 - The `## Service-registration` section of the package README gets:
   - a `### Registration modes` subsection: TryAdd, TryAddEnumerable, `DefaultMode`, and the hosted-service equivalence;
-  - a `### Forwarding` subsection;
+  - a `### Forwarding` subsection, with the lifetime rule and why (F10);
   - a `### Registration order` subsection (D11);
   - rows in the patterns table;
-  - REGISTER006-010 in the diagnostics table.
-- `SourceGenerators/CHANGELOG.md` gets a `## 14.1.0` entry:
-  - `### Added`: modes, `DefaultMode`, forwarding and the diagnostics;
-  - `### Changed`: the generated method's body is now statements with fully-qualified calls; the registrations and
-    their order are the same.
+  - REGISTER006-012 in the diagnostics table, with REGISTER011's code fix.
+- `SourceGenerators/CHANGELOG.md`:
+  - line 3 rewritten: each generator moves in lockstep with its Attributes package; generators are versioned
+    independently, and each entry names the packages it releases;
+  - a `## 14.1.0` entry for `MintPlayer.SourceGenerators` and `MintPlayer.SourceGenerators.Attributes`, with
+    `### Added` (modes, `DefaultMode`, forwarding, the diagnostics and the code fix) and `### Changed` (the generated
+    method's body is now statements with fully-qualified calls; the registrations and their order are the same; the
+    Attributes package jumps from 13.1.2 to 14.1.0 to join its generator's version, with nothing breaking).
+- `coverage.yml` gets the four `versioning.groups` of D12.
+- The PR description carries the D12 hand-tag instruction.
 
 ## Spikes (each a RED test that stays as a test case, unless marked as a probe)
 
@@ -258,8 +353,8 @@ descriptor assertions at run time wherever the test is really about the registra
 | S2 | F4 at run time (DI 11.0.0) | `ServiceDescriptor.Singleton<IHostedService>(sp => …)` throws in `TryAddEnumerable`; `<IHostedService, Sweeper>(sp => …)` does not; a forwarded and a plain `<I, C>` descriptor de-duplicate; both de-duplicate against `AddHostedService<Sweeper>()`. | D4's TryAddEnumerable column |
 | S3 | Do all the emitted shapes compile against Abstractions **2.1.0**? | **Probe, not committed** (CI may not have that package cached). Compile M11's output with a `MetadataReference` to `~/.nuget/packages/microsoft.extensions.dependencyinjection.abstractions/2.1.0/lib/netstandard2.0`, then do the same with 11.0.0. | D5's names, F3 |
 | S4 | Is the emitted order syntax-tree order, and does it survive incremental runs? | O1-O3: swap the trees; `RunKeystroke` on the first tree; add a tree at the front. | D11's wording. If the order is not stable across incremental runs, stop and ask. |
-| S5 | Where do REGISTER008 and REGISTER009 run? | (a) per declaration, from `type.GetAttributes()`, which sees every partial part; or (b) after `Collect`, over every registration of the same resolved method, with forward registrations carrying a `LocationKey`. Measure with `RunKeystroke`: an edit to the part that holds the self-registration must update the forward's diagnostic (F6, X7); an unrelated edit above a forward class must not re-run the output step. | R5. (b) is the honest "same method" check (D7), because method names are only resolved in the producer. |
-| S6 | `[RegisterFactory]` under TryAdd and TryAddEnumerable | Both factory shapes (`Create()` and `Create(IServiceProvider)`) returning `C`, and one returning `I`. | D4's factory rows. Proposed: under TryAddEnumerable a factory returning only `I` is skipped, like today's unusable factories (F6). |
+| S5 | What do the post-`Collect` checks (R5) cost incrementally? | `RunKeystroke`. An edit to the partial part that holds the self-registration updates the forward's REGISTER008 (F6, X7). An unrelated edit above a forwarded class re-runs only the checks, not the source output. An edit above a plain `Add` class re-runs nothing. | R5's `LocationKey` rule; whether to narrow which registrations carry one. |
+| ~~S6~~ | ~~`[RegisterFactory]` under TryAddEnumerable~~ | Settled in the grill: D14 (F11). Its cases are X8-X10. | — |
 
 ## Test cases
 
@@ -279,7 +374,7 @@ method on a `ServiceCollection` (twice where it matters), and assert on the desc
 | M7 | Generic `Repo<T> : IRepo<T>` under each mode | compiles; `AddX<string>()` resolves `IRepo<string>`; TryAddEnumerable de-duplicates |
 | M8 | A `record` under each mode | compiles; resolves |
 | M9 | `[RegisterFactory]` (both shapes) + `Mode = TryAdd` | `TryAddScoped<I>(services, f)`; an app's registration wins |
-| M10 | `[RegisterFactory]` + `Mode = TryAddEnumerable` | per S6 |
+| M10 | `[RegisterFactory]` returning `C` (both shapes) + `Mode = TryAddEnumerable` | `TryAddEnumerable(services, SD.Scoped<I, C>(f))`; the factory's instance resolves; method twice → one descriptor |
 | M11 | Snapshot: one method mixing Add, TryAdd, TryAddEnumerable and forward | statement form, fully-qualified calls, `return services;`, no `using` |
 | M12 | An Add-only input from the existing corpus | the same `(ServiceType, ImplementationType, Lifetime)` list in the same order as on master (D6 changes no behaviour) |
 
@@ -294,18 +389,26 @@ method on a `ServiceCollection` (twice where it matters), and assert on the desc
 | F5 | Generic forward (`Repo<T>`) | works |
 | F6 | Partial class: self on one part, forward on the other | no REGISTER008 |
 | F7 | `[RegisterFactory]` + self + forward | factory on the self-registration only; the forward resolves the factory-made instance |
+| F8 | A disposable singleton with a same-lifetime forward; scope disposed | the singleton is not disposed (F10's P1 can't be reached through `[Register]`) |
 
 ### `Generators/ServiceRegistrationsModeRulesTests.cs`
 
 | ID | Scenario | Expected |
 |---|---|---|
 | X1 | `[Register(Scoped, Mode = TryAddEnumerable)]` | REGISTER006 at the attribute; nothing emitted for it |
-| X2 | `[Register(Scoped, Forward = true)]` | REGISTER007 |
+| X2 | `[Register(Scoped, Forward = true)]` | REGISTER007; nothing emitted for it |
 | X3 | Forward without a self-registration | REGISTER008 (warning); the forward is still emitted |
 | X4 | Forward whose self-registration is under another `methodNameHint` | REGISTER008 |
-| X5 | Self `Scoped`, forward `Singleton` | REGISTER009 |
+| X5 | Self `Singleton`, forward `Scoped`; and self `Scoped`, forward `Singleton` | REGISTER009 (error), twice; neither forward emitted |
 | X6 | `Mode = (ERegistrationMode)42`; `DefaultMode = TryAddEnumerable` | REGISTER010, twice |
 | X7 | `RunGeneratorTwice` / `RunKeystroke` over a forwarding class | cached on a no-op; the diagnostics update per S5 |
+| X8 | `Mode = TryAddEnumerable`, `[RegisterFactory] static IHandler Create()` | REGISTER011 at `IHandler` in the factory's signature; the registration is emitted without the factory |
+| X9 | X8's code fix | the return type becomes `AuditHandler`; REGISTER011 gone; output as M10 |
+| X10 | X8's factory also serving a `[Register(typeof(IHandler), Scoped)]` (Add) on the class; and a factory body `return existing;` typed `IHandler` | the Add registration keeps the factory; the fix is still offered and leaves CS0266 in the body |
+| X11 | Two classes `[Register(typeof(IFoo), Scoped, Mode = TryAdd)]` in one method | REGISTER012 at the later one, naming the earlier |
+| X12 | `DefaultMode = TryAdd`, two plain `[Register(typeof(IHandler), Scoped)]` | REGISTER012, with the TryAddEnumerable hint |
+| X13 | Add then TryAdd of one service in one method; a TryAdd forward after an Add of its service | REGISTER012, both |
+| X14 | The same two TryAdds in two different method hints; TryAddEnumerable after an Add of the same service | no REGISTER012 |
 
 ### `Generators/ServiceRegistrationsOrderTests.cs`
 
@@ -322,24 +425,21 @@ Run the full suite once, at the end.
 
 ## Milestones (red → green, one PR)
 
-1. **M1 Spikes.** Add R1 (attribute surface only). Write M1-M12, F1-F7, X1-X7 and O1-O3, plus S2 as a test. Run S3 as
-   a probe. Commit with the red/green tally in this table, and adjust D4, D7 and D11 to what S2-S6 found.
-2. **M2 Model and discovery.** R2, R3; X1, X2, X6 green.
-3. **M3 Producer.** R4, R7; M*, F1-F5, F7 and O* green; the snapshot reviewed and accepted.
-4. **M4 Forward checks.** R5, R6; X3-X5, X7 and F6 green.
-5. **M5 Docs.** R8. Full `MintPlayer.SourceGenerators.Tests` run. Open the PR with `Fixes #225`.
+1. **M1 Spikes.** Add R1 (attribute surface only). Write M1-M12, F1-F8, X1-X14 and O1-O3, plus S2 as a test. Run S3 as
+   a probe. Commit with the red/green tally in this table, and adjust D11 to what S4 found.
+2. **M2 Model and discovery.** R2, R3, R6; X1, X2, X6 and X8 green.
+3. **M3 Producer.** R4, R8; M*, F1-F5, F7, F8 and O* green; the snapshot reviewed and accepted.
+4. **M4 Cross-registration checks.** R5; X3-X5, X7, X11-X14 and F6 green; S5's measurements recorded.
+5. **M5 Code fix.** R7; X9, X10 green.
+6. **M6 Docs and release.** R9, including the `coverage.yml` groups. Full `MintPlayer.SourceGenerators.Tests` run.
+   Open the PR with `Fixes #225` and the D12 hand-tag instruction in the description.
 
 ## Acceptance criteria
 
-- M1-M12, F1-F7, X1-X7 and O1-O3 green, and the full `MintPlayer.SourceGenerators.Tests` suite green.
+- M1-M12, F1-F8, X1-X14 and O1-O3 green, and the full `MintPlayer.SourceGenerators.Tests` suite green.
 - S3: M11's output compiles against Abstractions 2.1.0 and 11.0.0.
 - Built against the local generator, a scratch project (not committed) moves `SparkMessagingExtensions.cs:22-24`
   and one hosted service to `[Register]`, and resolves the same instances as the hand-written code.
-- README and CHANGELOG carry R8.
-
-## Open questions for the design grill
-
-1. D7: REGISTER008 a warning (proposed) or an error?
-2. D3: `DefaultMode` per assembly only, or per method name hint as well?
-3. Non-goals: is the "TryAdd that can never apply" warning wanted in this PR after all?
-4. Naming: `Forward` (the issue's suggestion) or something more explicit, such as `ForwardToSelf` or `ResolveFromImplementation`?
+- README, CHANGELOG and `coverage.yml` carry R9.
+- After the merge: `MintPlayer.SourceGenerators` 14.1.0 and `MintPlayer.SourceGenerators.Attributes` 14.1.0 are
+  published, and their tags sit on the merge commit (D12).
