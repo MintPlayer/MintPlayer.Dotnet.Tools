@@ -17,11 +17,11 @@
 | Milestone | State | Notes |
 |---|---|---|
 | M1 Spikes / RED tests | done | 52 cases: 12 green, 40 red, each for the stated reason (S1). Green: S2a, S2bcd, O1-O3 (S4), M12, X7a, X14, and M8 (the mode is ignored, so a record registers with Add). Red X15 confirms F13. S3 compiled. |
-| M2 Model and discovery | implemented | `RegistrationSite`/`Sites`, `Mode`, `IsForward`, `DefaultMode`; REGISTER006/007/010/011 in discovery; descriptors and `AnalyzerReleases.Unshipped.md` |
-| M3 Producer | implemented | statement form via one `WriteRegistration`; grouped by resolved name (F13); 17 text assertions rewritten (3 became descriptor assertions); `ServiceRegistrations` snapshot rewritten by hand |
-| M4 Cross-registration checks | implemented | `RegistrationPlan` (`ServiceRegistrationsGenerator.Plan.cs`) shared by producer and checks; S5 not yet measured |
-| M5 Code fix | implemented | `Diagnostics/RegisterFactoryReturnTypeCodeFixProvider.cs` |
-| M6 Docs, `coverage.yml`, full run, PR | in progress | README, CHANGELOG 14.1.0 and `coverage.yml` groups written; next: full test run, then PR |
+| M2 Model and discovery | done | `RegistrationSite`/`Sites`, `Mode`, `IsForward`, `DefaultMode`; REGISTER006/007/010/011 in discovery; descriptors and `AnalyzerReleases.Unshipped.md` |
+| M3 Producer | done | statement form via one `WriteRegistration`; grouped by resolved name (F13); 17 text assertions rewritten (3 became descriptor assertions); `ServiceRegistrations` snapshot rewritten by hand |
+| M4 Cross-registration checks | done | `RegistrationPlan` (`ServiceRegistrationsGenerator.Plan.cs`) shared by producer and checks; S5 below |
+| M5 Code fix | done | `Diagnostics/RegisterFactoryReturnTypeCodeFixProvider.cs` |
+| M6 Docs, `coverage.yml`, full run, PR | done | README, CHANGELOG 14.1.0, `coverage.yml` groups. `MintPlayer.SourceGenerators.Tests` without the E2E packaging tests (no packaging change): 1210 passed, 0 failed, first run |
 
 Implementation notes (decided while building; they refine the requirements):
 
@@ -406,7 +406,14 @@ descriptor assertions at run time wherever the test is really about the registra
   build had no errors and no warnings.
 - **S4 green.** Syntax-tree order holds, class-level registrations come before assembly-level ones, and a keystroke
   or a tree added in front gives the same text as a fresh run (O1-O3). D11 stands as worded.
-- **S5** is measured after M4, when the checks exist. X7a is green now only because nothing carries a location yet.
+- **S5 (measured after M4).** Every site carries a location, yet the source output stays cached:
+  - `IncrementalOutputCachingTests.AnIrrelevantEdit_IsServedFromCache` is green for both ServiceRegistrations
+    fixtures (class-level, and assembly-level on a record) under leading, trailing, comment-only and other-file edits;
+  - `ReportDiagnosticsIncrementalityTests.AReporterWithNothingToReport_RunsNoOutputStepAfterAnEdit` is green;
+  - X7a (a TryAdd class with a TryAdd forward, edited above) runs no output step as Modified;
+  - X7b raises REGISTER008 when the self-registration is removed from the other partial part.
+
+  The checks re-run on such an edit and return equal (usually empty) results, so nothing needs narrowing.
 
 ## Test cases
 
