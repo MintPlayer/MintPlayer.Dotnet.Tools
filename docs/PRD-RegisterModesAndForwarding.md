@@ -42,6 +42,11 @@ Implementation notes (decided while building; they refine the requirements):
   type.
 - **N6.** `[assembly: Register(typeof(Ext), typeof(Ext), …)]` counts as a self-registration for REGISTER006 and 007.
   Its emission is unchanged (`AddL<Ext, Ext>`).
+- **N7 (allocations, B2's SG5 benchmark).** A relevant edit re-runs the producer and the checks, and both resolve the
+  method name of every registration. With no hint, that meant sanitizing the assembly name each time, about 150 times
+  per edit over SG5's 50 services. `RegistrationPlan.MethodNames` resolves the default name once per run. That took
+  about 79 KB off SG5's relevant edit (3,225,752 to 3,146,576 B, measured locally). What remains of the growth over
+  14.0.0 is the second post-`Collect` pass and the new pipeline nodes' state tables.
 
 ## Overview
 

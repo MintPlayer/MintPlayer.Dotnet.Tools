@@ -24,15 +24,24 @@ public static class RegistrationPlan
     private const string DefaultMethodNameFallback = "Services";
 
     /// <summary>
-    /// The generated method's name: the hint, else the assembly's <c>DefaultMethodName</c>, else the assembly name,
-    /// always starting with <c>Add</c>.
+    /// The generated methods' names for one run: the hint, else the assembly's <c>DefaultMethodName</c>, else the
+    /// assembly name, always starting with <c>Add</c>.
     /// </summary>
-    public static string MethodName(string? hint, AssemblyRegistrationConfig config)
+    /// <remarks>
+    /// Create one per run and ask it for every registration. The default name is resolved once, here: sanitizing the
+    /// assembly name for each registration allocated about 1 KB a time, three times per registration per run.
+    /// </remarks>
+    public sealed class MethodNames
     {
-        var name = hint.NullIfEmpty()
-            ?? config.DefaultMethodName.NullIfEmpty()
-            ?? SanitizeAssemblyName(config.AssemblyName);
-        return name.StartsWith(MethodPrefix, StringComparison.Ordinal) ? name : MethodPrefix + name;
+        private readonly string defaultName;
+
+        public MethodNames(AssemblyRegistrationConfig config)
+            => defaultName = WithPrefix(config.DefaultMethodName.NullIfEmpty() ?? SanitizeAssemblyName(config.AssemblyName));
+
+        /// <summary>The name of the method a registration with <paramref name="hint"/> lands in.</summary>
+        public string Of(string? hint) => hint.NullIfEmpty() is { } explicitHint ? WithPrefix(explicitHint) : defaultName;
+
+        private static string WithPrefix(string name) => name.StartsWith(MethodPrefix, StringComparison.Ordinal) ? name : MethodPrefix + name;
     }
 
     /// <summary>The mode to emit: the registration's own, else the assembly's <c>DefaultMode</c>, else Add (D2, D3).</summary>
@@ -45,10 +54,10 @@ public static class RegistrationPlan
     /// Identifies the generated method: its name, and for a generic registration its arity and constraints, which
     /// decide which generic method of that name it goes in.
     /// </summary>
-    public static string MethodKey(ServiceRegistration registration, AssemblyRegistrationConfig config)
+    public static string MethodKey(ServiceRegistration registration, MethodNames names)
         => registration.IsGeneric
-            ? $"{MethodName(registration.MethodNameHint, config)}<{ConstraintSignature(registration.GenericInfo!)}>"
-            : MethodName(registration.MethodNameHint, config);
+            ? $"{names.Of(registration.MethodNameHint)}<{ConstraintSignature(registration.GenericInfo!)}>"
+            : names.Of(registration.MethodNameHint);
 
     /// <summary>
     /// The arity and constraints of a generic registration. Registrations with the same signature share one generic
@@ -98,17 +107,18 @@ public static class RegistrationPlan
     private static List<Finding> Analyze(IReadOnlyList<ServiceRegistration> registrations, AssemblyRegistrationConfig config, CancellationToken ct)
     {
         var findings = new List<Finding>();
+        var names = new MethodNames(config);
 
         // GroupBy keeps the order of first appearance, and each group the input order.
         var methods = registrations
             .Select((registration, index) => (Registration: registration, Index: index))
-            .GroupBy(r => MethodKey(r.Registration, config), StringComparer.Ordinal);
+            .GroupBy(r => MethodKey(r.Registration, names), StringComparer.Ordinal);
 
         foreach (var method in methods)
         {
             ct.ThrowIfCancellationRequested();
             var members = method.ToList();
-            var methodName = MethodName(members[0].Registration.MethodNameHint, config);
+            var methodName = names.Of(members[0].Registration.MethodNameHint);
             var notEmitted = new HashSet<int>();
 
             // D7, D8: a forward needs a self-registration of its class in this method, with its own lifetime.

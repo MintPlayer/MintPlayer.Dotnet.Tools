@@ -51,6 +51,7 @@ public class RegistrationsProducer : Producer
         // the same analysis.
         var notEmitted = RegistrationPlan.NotEmitted(registrations, assemblyConfig, cancellationToken);
         var emitted = registrations.Where((_, index) => !notEmitted.Contains(index));
+        var methodNames = new RegistrationPlan.MethodNames(assemblyConfig);
 
         using (writer.OpenBlock($"namespace {RootNamespace}"))
         {
@@ -59,7 +60,7 @@ public class RegistrationsProducer : Producer
             {
                 // Grouped by the resolved name, not the raw hint: a hint equal to DefaultMethodName names the same
                 // method as no hint, and grouping by the hint emitted that method twice (F13, CS0111).
-                foreach (var methodGroup in emitted.GroupBy(sr => RegistrationPlan.MethodName(sr.MethodNameHint, assemblyConfig), StringComparer.Ordinal))
+                foreach (var methodGroup in emitted.GroupBy(sr => methodNames.Of(sr.MethodNameHint), StringComparer.Ordinal))
                 {
                     cancellationToken.ThrowIfCancellationRequested();
                     var methodName = methodGroup.Key;
