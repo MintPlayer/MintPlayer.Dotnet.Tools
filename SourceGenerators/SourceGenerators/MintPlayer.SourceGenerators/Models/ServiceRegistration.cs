@@ -61,14 +61,41 @@ public partial class ServiceRegistration
     /// Null when IsGeneric is false.
     /// </summary>
     public GenericTypeInfo? GenericInfo { get; set; }
+
+    /// <summary>
+    /// The mode as written on the attribute, a defined value. <see cref="Attributes.ERegistrationMode.Unspecified"/> is
+    /// resolved against the assembly's <c>DefaultMode</c> after <c>Collect</c>, by <see cref="Generators.RegistrationPlan"/>.
+    /// </summary>
+    public Attributes.ERegistrationMode Mode { get; set; }
+
+    /// <summary>
+    /// A forward: the service type is resolved from the class's own registration (<c>Forward = true</c>). Never true
+    /// for a self-registration (REGISTER007), and a forward carries no <see cref="FactoryExpressions"/>.
+    /// </summary>
+    public bool IsForward { get; set; }
 }
 
+/// <summary>
+/// One registration with the location of its attribute, for the cross-registration checks (REGISTER008, 009, 012).
+/// </summary>
+/// <remarks>
+/// The producer never sees a site, only <see cref="Registration"/>: a location moves with every edit above the class,
+/// and the source output must not re-run for that.
+/// </remarks>
+[GenerateEquality]
+public partial class RegistrationSite
+{
+    public ServiceRegistration Registration { get; set; } = new();
+
+    /// <summary>The attribute's location, or null when it has none.</summary>
+    public LocationKey? Location { get; set; }
+}
 
 /// <summary>
-/// The registrations one <c>[Register]</c>-attributed declaration (or the assembly) contributes.
+/// The registrations one <c>[Register]</c>-attributed declaration (or the assembly) contributes, in attribute order.
 /// </summary>
 [GenerateEquality]
 public partial class RegistrationSet
 {
-    public EquatableArray<ServiceRegistration> Registrations { get; set; } = EquatableArray<ServiceRegistration>.Empty;
+    public EquatableArray<RegistrationSite> Sites { get; set; } = EquatableArray<RegistrationSite>.Empty;
 }

@@ -17,11 +17,11 @@
 | Milestone | State | Notes |
 |---|---|---|
 | M1 Spikes / RED tests | done | 52 cases: 12 green, 40 red, each for the stated reason (S1). Green: S2a, S2bcd, O1-O3 (S4), M12, X7a, X14, and M8 (the mode is ignored, so a record registers with Add). Red X15 confirms F13. S3 compiled. |
-| M2 Model and discovery | in progress | |
-| M3 Producer | todo | |
-| M4 Cross-registration checks | todo | |
-| M5 Code fix | todo | |
-| M6 Docs, `coverage.yml`, full run, PR | todo | |
+| M2 Model and discovery | implemented | `RegistrationSite`/`Sites`, `Mode`, `IsForward`, `DefaultMode`; REGISTER006/007/010/011 in discovery; descriptors and `AnalyzerReleases.Unshipped.md` |
+| M3 Producer | implemented | statement form via one `WriteRegistration`; grouped by resolved name (F13); 17 text assertions rewritten (3 became descriptor assertions); `ServiceRegistrations` snapshot rewritten by hand |
+| M4 Cross-registration checks | implemented | `RegistrationPlan` (`ServiceRegistrationsGenerator.Plan.cs`) shared by producer and checks; S5 not yet measured |
+| M5 Code fix | implemented | `Diagnostics/RegisterFactoryReturnTypeCodeFixProvider.cs` |
+| M6 Docs, `coverage.yml`, full run, PR | in progress | README, CHANGELOG 14.1.0 and `coverage.yml` groups written; next: full test run, then PR |
 
 Implementation notes (decided while building; they refine the requirements):
 
@@ -33,7 +33,15 @@ Implementation notes (decided while building; they refine the requirements):
   plus, for generic registrations, the same arity and constraint signature. The producer and the checks share one
   resolver. REGISTER009's forwards are dropped by the producer through the same shared analysis.
 - **N3.** REGISTER012 counts every earlier registration of the service type in the method, TryAddEnumerable included:
-  a `TryAddEnumerable` descriptor registers the service type, so a later TryAdd of it is dead too.
+  a `TryAddEnumerable` descriptor registers the service type, so a later TryAdd of it is dead too. A REGISTER009 forward
+  is not emitted, so it doesn't count. A TryAdd with several factories (D4) is reported once, naming itself.
+- **N4 (R3).** DiscoverAssembly reports the `DefaultMode` half of REGISTER010, since it already reads the assembly's
+  attributes. The config provider only stores `Unspecified` for an invalid value, so it stays a plain value.
+- **N5.** REGISTER006, 007 and 010 sit on the named argument (`Mode = …`, `Forward = true`, `DefaultMode = …`), which
+  is the part to change. REGISTER008, 009 and 012 sit on the whole attribute. REGISTER011 sits on the factory's return
+  type.
+- **N6.** `[assembly: Register(typeof(Ext), typeof(Ext), …)]` counts as a self-registration for REGISTER006 and 007.
+  Its emission is unchanged (`AddL<Ext, Ext>`).
 
 ## Overview
 
@@ -338,7 +346,8 @@ Assembly config gains `DefaultMode`. Only enums and bools: `Guards/PipelineModel
 - They attach no factories to a forward.
 - Under `TryAddEnumerable` they keep only factories whose return type converts by reference to `C`, and report
   REGISTER011 at the return type of each factory left out (D14).
-- The assembly-config provider reads `DefaultMode` and reports the `DefaultMode` half of REGISTER010.
+- The assembly-config provider reads `DefaultMode`. `DiscoverAssembly` reports the `DefaultMode` half of REGISTER010
+  (N4).
 
 **R4: Producer.** D5 and D6, and the emission table, for the non-generic and the generic methods. One private helper
 writes a registration statement, so the two methods can't drift apart (today they duplicate the `Add` logic).

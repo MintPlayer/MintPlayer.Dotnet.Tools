@@ -191,8 +191,10 @@ public class ServiceRegistrationsShapesTests
             public class PersonRepository : IRepository<string> { }
             """);
 
-        run.Errors.Should().BeEmpty(run.ErrorText);
-        run.AllSources.Should().Contain(".AddScoped<global::Demo.IRepository<string>, global::Demo.PersonRepository>()");
+        var emitted = new EmittedRegistrations(run);
+        var closed = emitted.Type("IRepository`1").MakeGenericType(typeof(string));
+        emitted.Registered().Should().ContainSingle(d => d.ServiceType == closed)
+            .Which.ImplementationType.Should().Be(emitted.Type("PersonRepository"));
         run.AllSources.Should().NotContain("typeof(");
     }
 

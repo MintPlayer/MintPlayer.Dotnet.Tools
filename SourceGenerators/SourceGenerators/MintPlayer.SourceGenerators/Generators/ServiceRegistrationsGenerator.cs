@@ -4,6 +4,8 @@ using Microsoft.Extensions.DependencyInjection;
 using MintPlayer.SourceGenerators.Attributes;
 using MintPlayer.SourceGenerators.Models;
 using MintPlayer.SourceGenerators.Tools;
+using System.Collections.Immutable;
+using System.Globalization;
 using System.Text;
 
 namespace MintPlayer.SourceGenerators.Generators;
@@ -29,9 +31,12 @@ public class ServiceRegistrationsGenerator : IncrementalGenerator
             static (node, ct) => node is ClassDeclarationSyntax or RecordDeclarationSyntax,
             static (ctx, ct) => DiscoverClass(ctx, ct));
 
-        var classRegistrationsProvider = classRegistrations
-            .Models()
-            .SelectMany(static (set, ct) => set.Registrations.AsImmutableArray())
+        var classSets = classRegistrations.Models();
+
+        // The producer's input has no location (N1): a class that moves down re-runs this step, which gives equal
+        // registrations, so the source output stays cached.
+        var classRegistrationsProvider = classSets
+            .SelectMany(static (set, ct) => RegistrationsOf(set))
             .Collect();
 
         // Assembly-level [Register] attributes (for third-party types). A CompilationProvider.Select re-runs on every
@@ -57,6 +62,8 @@ public class ServiceRegistrationsGenerator : IncrementalGenerator
                     AssemblyName = compilation.Assembly.Name,
                     DefaultMethodName = configAttr.GetArgument<string?>(nameof(ServiceRegistrationConfigurationAttribute.DefaultMethodName), null),
                     DefaultAccessibility = Enum.IsDefined(typeof(EGeneratedAccessibility), defaultAccessibility) ? defaultAccessibility : EGeneratedAccessibility.Unspecified,
+                    // Only Add and TryAdd can be a default; DiscoverAssembly reports anything else (REGISTER010).
+                    DefaultMode = ReadDefaultMode(configAttr) is var mode && IsValidDefaultMode(mode) ? mode : ERegistrationMode.Unspecified,
                 };
             });
 
@@ -64,7 +71,20 @@ public class ServiceRegistrationsGenerator : IncrementalGenerator
         // collection on every run, so it is an EquatableArray to compare by value.
         var allRegistrationsProvider = classRegistrationsProvider
             .Combine(assemblyRegistrations)
-            .Select(static (combined, ct) => combined.Left.Concat(combined.Right.Model?.Registrations ?? EquatableArray<ServiceRegistration>.Empty).ToEquatableArray());
+            .Select(static (combined, ct) => combined.Left.Concat(RegistrationsOf(combined.Right.Model)).ToEquatableArray());
+
+        // REGISTER008, 009 and 012 compare registrations across declarations, so they run after Collect, over the
+        // sites (registrations with their locations), in the order the producer emits them (R5).
+        var crossRegistrationDiagnostics = classSets
+            .Collect()
+            .Combine(assemblyRegistrations)
+            .Combine(assemblyConfigProvider)
+            .SelectMany(static (input, ct) => RegistrationPlan.Check(
+                input.Left.Left.SelectMany(static set => set.Sites.AsImmutableArray())
+                    .Concat(input.Left.Right.Model?.Sites.AsImmutableArray() ?? ImmutableArray<RegistrationSite>.Empty)
+                    .ToList(),
+                input.Right,
+                ct));
 
         var registerAttributeSourceProvider = allRegistrationsProvider
             .Join(knowsDependencyInjectionAbstractionsProvider)
@@ -80,7 +100,71 @@ public class ServiceRegistrationsGenerator : IncrementalGenerator
         context.ProduceCode(registerAttributeSourceProvider);
         context.ReportDiagnostics(
             classRegistrations.Diagnostics(),
-            assemblyRegistrations.SelectMany(static (d, ct) => d.Diagnostics.AsImmutableArray()));
+            assemblyRegistrations.SelectMany(static (d, ct) => d.Diagnostics.AsImmutableArray()),
+            crossRegistrationDiagnostics);
+    }
+
+    private static ImmutableArray<ServiceRegistration> RegistrationsOf(RegistrationSet? set)
+        => set is null
+            ? ImmutableArray<ServiceRegistration>.Empty
+            : set.Sites.AsImmutableArray().Select(static site => site.Registration).ToImmutableArray();
+
+    private static ERegistrationMode ReadDefaultMode(AttributeData? configAttr)
+        => configAttr.GetArgument(nameof(ServiceRegistrationConfigurationAttribute.DefaultMode), ERegistrationMode.Unspecified);
+
+    private static bool IsValidDefaultMode(ERegistrationMode mode)
+        => mode is ERegistrationMode.Unspecified or ERegistrationMode.Add or ERegistrationMode.TryAdd;
+
+    /// <summary>
+    /// Reads <c>Mode</c> and <c>Forward</c>. An undefined mode, such as <c>(ERegistrationMode)42</c>, is REGISTER010 and
+    /// reads as <see cref="ERegistrationMode.Unspecified"/>: the default mode applies.
+    /// </summary>
+    private static (ERegistrationMode Mode, bool Forward) ReadModeAndForward(AttributeData attr, List<DiagnosticInfo> diagnostics, CancellationToken ct)
+    {
+        var mode = attr.GetArgument(nameof(RegisterAttribute.Mode), ERegistrationMode.Unspecified);
+        if (!Enum.IsDefined(typeof(ERegistrationMode), mode))
+        {
+            diagnostics.Add(DiagnosticInfo.Create(
+                DiagnosticRules.RegisterModeUndefined, ArgumentLocation(attr, nameof(RegisterAttribute.Mode), ct),
+                nameof(RegisterAttribute.Mode), ((int)mode).ToString(CultureInfo.InvariantCulture),
+                "it is not a defined ERegistrationMode value", "The default mode"));
+            mode = ERegistrationMode.Unspecified;
+        }
+        return (mode, attr.GetArgument(nameof(RegisterAttribute.Forward), false));
+    }
+
+    /// <summary>
+    /// The location of the named argument <paramref name="name"/> (<c>Mode = …</c>) of <paramref name="attr"/>, or of
+    /// the whole attribute when it has no such argument.
+    /// </summary>
+    private static Location? ArgumentLocation(AttributeData attr, string name, CancellationToken ct)
+    {
+        var syntax = attr.ApplicationSyntaxReference?.GetSyntax(ct);
+        if (syntax is AttributeSyntax { ArgumentList: { } arguments })
+        {
+            foreach (var argument in arguments.Arguments)
+            {
+                if (argument.NameEquals?.Name.Identifier.ValueText == name)
+                    return argument.GetLocation();
+            }
+        }
+        return syntax?.GetLocation();
+    }
+
+    /// <summary>REGISTER006 and REGISTER007: the two things a self-registration cannot be. True when one was reported.</summary>
+    private static bool ReportInvalidSelfRegistration(AttributeData attr, string typeName, ERegistrationMode mode, bool forward, List<DiagnosticInfo> diagnostics, CancellationToken ct)
+    {
+        if (forward)
+        {
+            diagnostics.Add(DiagnosticInfo.Create(DiagnosticRules.RegisterForwardOnSelf, ArgumentLocation(attr, nameof(RegisterAttribute.Forward), ct), typeName));
+            return true;
+        }
+        if (mode == ERegistrationMode.TryAddEnumerable)
+        {
+            diagnostics.Add(DiagnosticInfo.Create(DiagnosticRules.RegisterTryAddEnumerableOnSelf, ArgumentLocation(attr, nameof(RegisterAttribute.Mode), ct), typeName));
+            return true;
+        }
+        return false;
     }
 
     private static Discovered<RegistrationSet>? DiscoverClass(GeneratorAttributeSyntaxContext ctx, CancellationToken ct)
@@ -90,24 +174,26 @@ public class ServiceRegistrationsGenerator : IncrementalGenerator
             return null;
 
         var compilation = ctx.SemanticModel.Compilation;
-        var registrations = new List<ServiceRegistration>();
+        var sites = new List<RegistrationSite>();
         var diagnostics = new List<DiagnosticInfo>();
 
         // Read once per declaration, not per attribute.
         var factories = type.GetMembers()
             .OfType<IMethodSymbol>()
             .Where(m => m.IsStatic && m.HasAttribute(RegisterFactoryAttributeName))
-            .Select(m => (m.Name, ReturnType: m.ReturnType as INamedTypeSymbol, Shape: ClassifyFactory(m)))
+            .Select(m => (Method: m, m.Name, ReturnType: m.ReturnType as INamedTypeSymbol, Shape: ClassifyFactory(m)))
             .Where(m => m.ReturnType is not null && m.Shape != EFactoryShape.Unsupported)
             .ToArray();
+
+        // REGISTER011 once per factory, however many TryAddEnumerable registrations it cannot serve.
+        var reportedFactories = new HashSet<IMethodSymbol>(SymbolEqualityComparer.Default);
 
         foreach (var attr in ctx.Attributes)
         {
             ct.ThrowIfCancellationRequested();
 
-            // Only a registration that reports a diagnostic carries its location. A line-based location changes
-            // whenever code above the class grows, so a clean registration holding one would re-run the output step
-            // for every edit higher up in the file.
+            // Every site carries its attribute's location, for the cross-registration checks (N1). The producer's
+            // input drops it, so an edit above the class re-runs the checks but not the source output.
             Location? AttributeLocation() => attr.ApplicationSyntaxReference?.GetSyntax(ct).GetLocation() ?? type.Locations.FirstOrDefault();
 
             var formalParamCount = attr.AttributeConstructor?.Parameters.Length ?? 0; // includes optional params
@@ -129,6 +215,7 @@ public class ServiceRegistrationsGenerator : IncrementalGenerator
 
             var methodNameHint = attr.GetArgument<string?>("methodNameHint", null);
             var accessibility = attr.GetArgument("accessibility", EGeneratedAccessibility.Unspecified);
+            var (mode, forward) = ReadModeAndForward(attr, diagnostics, ct);
 
             INamedTypeSymbol serviceType;
             if (formalParamCount == 3)
@@ -182,6 +269,10 @@ public class ServiceRegistrationsGenerator : IncrementalGenerator
                 }
             }
 
+            var selfRegistration = SymbolEqualityComparer.Default.Equals(serviceType, type);
+            if (selfRegistration && ReportInvalidSelfRegistration(attr, type.ToDisplayString(), mode, forward, diagnostics, ct))
+                continue;
+
             // The generated method lives in another class, so a private, protected or file-local type cannot be named
             // there: CS0122 / CS0246 in generated code (W6, P11). Report it instead.
             if ((FindInaccessible(type) ?? FindInaccessible(serviceType)) is { } inaccessible)
@@ -213,13 +304,16 @@ public class ServiceRegistrationsGenerator : IncrementalGenerator
                 continue;
             }
 
+            var site = new RegistrationSite { Location = AttributeLocation().AsKey() };
             if (ownTypeParameters.Length > 0)
             {
-                registrations.Add(new ServiceRegistration
+                site.Registration = new ServiceRegistration
                 {
                     Lifetime = lifetime,
                     MethodNameHint = methodNameHint,
                     Accessibility = accessibility,
+                    Mode = mode,
+                    IsForward = forward,
                     FactoryExpressions = [], // Factories not supported for open generics (yet)
                     IsGeneric = true,
                     GenericInfo = new GenericTypeInfo
@@ -230,12 +324,12 @@ public class ServiceRegistrationsGenerator : IncrementalGenerator
                         GenericImplementationTypeName = implementationTemplate,
                         ImplementationSimpleName = type.Name,
                     },
-                });
+                };
+                sites.Add(site);
                 continue;
             }
 
-            var selfRegistration = SymbolEqualityComparer.Default.Equals(serviceType, type);
-            registrations.Add(new ServiceRegistration
+            site.Registration = new ServiceRegistration
             {
                 // null means self-registration
                 ServiceTypeName = selfRegistration ? null : serviceType.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat),
@@ -243,28 +337,84 @@ public class ServiceRegistrationsGenerator : IncrementalGenerator
                 Lifetime = lifetime,
                 MethodNameHint = methodNameHint,
                 Accessibility = accessibility,
-                FactoryExpressions = factories
-                    .Where(f => IsUsableFactoryReturn(compilation, f.ReturnType!, serviceType))
+                Mode = mode,
+                IsForward = forward,
+                FactoryExpressions = FactoryExpressionsFor(serviceType),
+            };
+            sites.Add(site);
+
+            string[] FactoryExpressionsFor(INamedTypeSymbol registeredType)
+            {
+                // A forward's factory is the GetRequiredService lambda; the target keeps the [RegisterFactory] (D4).
+                if (forward)
+                    return [];
+
+                if (mode != ERegistrationMode.TryAddEnumerable)
+                {
+                    return factories
+                        .Where(f => IsUsableFactoryReturn(compilation, f.ReturnType!, registeredType))
+                        .Select(f => BuildFactoryExpression(type, f.Name, f.Shape))
+                        .ToArray();
+                }
+
+                // TryAddEnumerable tells implementations apart by the descriptor's implementation type, so the factory
+                // has to be typed as the class (F4, D14). One that serves only the service type is left out.
+                foreach (var f in factories)
+                {
+                    if (!IsUsableFactoryReturn(compilation, f.ReturnType!, type)
+                        && IsUsableFactoryReturn(compilation, f.ReturnType!, registeredType)
+                        && reportedFactories.Add(f.Method))
+                    {
+                        diagnostics.Add(DiagnosticInfo.Create(
+                            DiagnosticRules.RegisterFactoryNotUsableForTryAddEnumerable, ReturnTypeLocation(f.Method, ct),
+                            $"{type.Name}.{f.Name}", f.ReturnType!.ToDisplayString(), type.ToDisplayString()));
+                    }
+                }
+                return factories
+                    .Where(f => IsUsableFactoryReturn(compilation, f.ReturnType!, type))
                     .Select(f => BuildFactoryExpression(type, f.Name, f.Shape))
-                    .ToArray(),
-            });
+                    .ToArray();
+            }
         }
 
         return new Discovered<RegistrationSet>(
-            registrations.Count == 0 ? null : new RegistrationSet { Registrations = registrations.ToEquatableArray() },
+            sites.Count == 0 ? null : new RegistrationSet { Sites = sites.ToEquatableArray() },
             diagnostics.ToEquatableArray());
     }
 
+    /// <summary>Where REGISTER011 goes: the factory's return type, which its code fix rewrites.</summary>
+    private static Location? ReturnTypeLocation(IMethodSymbol method, CancellationToken ct)
+        => method.DeclaringSyntaxReferences.FirstOrDefault()?.GetSyntax(ct) is MethodDeclarationSyntax declaration
+            ? declaration.ReturnType.GetLocation()
+            : method.Locations.FirstOrDefault();
+
     private static Discovered<RegistrationSet> DiscoverAssembly(Compilation compilation, CancellationToken ct)
     {
-        var registrations = new List<ServiceRegistration>();
+        var sites = new List<RegistrationSite>();
         var diagnostics = new List<DiagnosticInfo>();
+
+        // The DefaultMode half of REGISTER010; the config provider stores Unspecified for these values.
+        if (compilation.Assembly.FindAttribute(ConfigurationAttributeName) is { } configAttr
+            && ReadDefaultMode(configAttr) is var defaultMode
+            && !IsValidDefaultMode(defaultMode))
+        {
+            var defined = Enum.IsDefined(typeof(ERegistrationMode), defaultMode);
+            diagnostics.Add(DiagnosticInfo.Create(
+                DiagnosticRules.RegisterModeUndefined,
+                ArgumentLocation(configAttr, nameof(ServiceRegistrationConfigurationAttribute.DefaultMode), ct),
+                nameof(ServiceRegistrationConfigurationAttribute.DefaultMode),
+                defined ? defaultMode.ToString() : ((int)defaultMode).ToString(CultureInfo.InvariantCulture),
+                defined
+                    ? "TryAddEnumerable adds one implementation among several, so it cannot be every registration's default; set it on those registrations"
+                    : "it is not a defined ERegistrationMode value",
+                nameof(ERegistrationMode.Add)));
+        }
 
         foreach (var attr in compilation.Assembly.FindAttributes(RegisterAttributeName))
         {
             ct.ThrowIfCancellationRequested();
 
-            // As for the class-level provider: only an erroneous registration keeps its location.
+            // As for the class-level provider: every site carries its location, and the producer's input drops it.
             Location? AttributeLocation() => attr.ApplicationSyntaxReference?.GetSyntax(ct).GetLocation();
 
             var formalParamCount = attr.AttributeConstructor?.Parameters.Length ?? 0;
@@ -285,6 +435,7 @@ public class ServiceRegistrationsGenerator : IncrementalGenerator
 
             var methodNameHint = attr.GetArgument<string?>("methodNameHint", null);
             var accessibility = attr.GetArgument("accessibility", EGeneratedAccessibility.Unspecified);
+            var (mode, forward) = ReadModeAndForward(attr, diagnostics, ct);
 
             if (formalParamCount == 4)
             {
@@ -294,14 +445,22 @@ public class ServiceRegistrationsGenerator : IncrementalGenerator
                 if (!attr.TryGetArgument<INamedTypeSymbol>("serviceType", out var implementationTypeSymbol) || implementationTypeSymbol is null)
                     continue;
 
-                registrations.Add(new ServiceRegistration
+                if (ReportInvalidSelfRegistration(attr, implementationTypeSymbol.ToDisplayString(), mode, forward, diagnostics, ct))
+                    continue;
+
+                sites.Add(new RegistrationSite
                 {
-                    ServiceTypeName = null, // null means self-registration
-                    ImplementationTypeName = implementationTypeSymbol.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat),
-                    Lifetime = lifetime,
-                    MethodNameHint = methodNameHint,
-                    Accessibility = accessibility,
-                    FactoryExpressions = [], // No factories for assembly-level registrations
+                    Location = AttributeLocation().AsKey(),
+                    Registration = new ServiceRegistration
+                    {
+                        ServiceTypeName = null, // null means self-registration
+                        ImplementationTypeName = implementationTypeSymbol.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat),
+                        Lifetime = lifetime,
+                        MethodNameHint = methodNameHint,
+                        Accessibility = accessibility,
+                        Mode = mode,
+                        FactoryExpressions = [], // No factories for assembly-level registrations
+                    },
                 });
             }
             else
@@ -313,20 +472,31 @@ public class ServiceRegistrationsGenerator : IncrementalGenerator
                 if (!attr.TryGetArgument<INamedTypeSymbol>("implementationType", out var implementationTypeSymbol) || implementationTypeSymbol is null)
                     continue;
 
-                registrations.Add(new ServiceRegistration
+                // typeof(Ext), typeof(Ext) is a self-registration too, with the same two errors.
+                if (SymbolEqualityComparer.Default.Equals(serviceTypeSymbol, implementationTypeSymbol)
+                    && ReportInvalidSelfRegistration(attr, implementationTypeSymbol.ToDisplayString(), mode, forward, diagnostics, ct))
+                    continue;
+
+                sites.Add(new RegistrationSite
                 {
-                    ServiceTypeName = serviceTypeSymbol.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat),
-                    ImplementationTypeName = implementationTypeSymbol.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat),
-                    Lifetime = lifetime,
-                    MethodNameHint = methodNameHint,
-                    Accessibility = accessibility,
-                    FactoryExpressions = [], // No factories for assembly-level registrations
+                    Location = AttributeLocation().AsKey(),
+                    Registration = new ServiceRegistration
+                    {
+                        ServiceTypeName = serviceTypeSymbol.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat),
+                        ImplementationTypeName = implementationTypeSymbol.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat),
+                        Lifetime = lifetime,
+                        MethodNameHint = methodNameHint,
+                        Accessibility = accessibility,
+                        Mode = mode,
+                        IsForward = forward,
+                        FactoryExpressions = [], // No factories for assembly-level registrations
+                    },
                 });
             }
         }
 
         return new Discovered<RegistrationSet>(
-            new RegistrationSet { Registrations = registrations.ToEquatableArray() },
+            new RegistrationSet { Sites = sites.ToEquatableArray() },
             diagnostics.ToEquatableArray());
     }
 

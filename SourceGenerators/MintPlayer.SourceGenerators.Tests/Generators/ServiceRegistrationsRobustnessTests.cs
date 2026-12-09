@@ -44,7 +44,7 @@ public class ServiceRegistrationsRobustnessTests
         if (registered)
         {
             run.Errors.Should().BeEmpty(run.ErrorText);
-            run.AllSources.Should().Contain(".AddScoped<global::Demo.Svc>()");
+            run.AllSources.Should().Contain(".AddScoped<global::Demo.Svc>(services);");
         }
         else
         {
@@ -76,7 +76,7 @@ public class ServiceRegistrationsRobustnessTests
             """);
 
         run.Errors.Should().BeEmpty(run.ErrorText);
-        run.AllSources.Should().Contain(".AddSingleton<global::Demo.IGreeter, global::Demo.Outer.Greeter>()");
+        run.AllSources.Should().Contain(".AddSingleton<global::Demo.IGreeter, global::Demo.Outer.Greeter>(services);");
     }
 
     [Fact]
@@ -90,7 +90,7 @@ public class ServiceRegistrationsRobustnessTests
             """);
 
         run.GeneratedErrors().Should().BeEmpty();
-        run.AllSources.Should().Contain(".AddTransient<global::Demo.Svc>()");
+        run.AllSources.Should().Contain(".AddTransient<global::Demo.Svc>(services);");
     }
 
     [Fact]
@@ -141,7 +141,7 @@ public class ServiceRegistrationsRobustnessTests
             """);
 
         run.GeneratedErrors().Should().BeEmpty();
-        run.AllSources.Should().Contain(".AddScoped<global::Demo.Other>()");
+        run.AllSources.Should().Contain(".AddScoped<global::Demo.Other>(services);");
     }
 
     /// <summary>
@@ -163,7 +163,7 @@ public class ServiceRegistrationsRobustnessTests
 
         run.Of("REGISTER004").Should().ContainSingle().Which.GetMessage().Should().Contain("7");
         run.Errors.Should().OnlyContain(d => d.Id == "REGISTER004", run.ErrorText);
-        run.AllSources.Should().Contain(".AddScoped<global::Demo.Other>()");
+        run.AllSources.Should().Contain(".AddScoped<global::Demo.Other>(services);");
         run.AllSources.Should().NotContain("global::Demo.Svc");
     }
 
@@ -205,8 +205,8 @@ public class ServiceRegistrationsRobustnessTests
             public partial class Svc { }
             """);
 
-        run.Errors.Should().BeEmpty(run.ErrorText);
-        Occurrences(run.AllSources, ".AddScoped<global::Demo.Svc>()").Should().Be(1);
+        var emitted = new EmittedRegistrations(run);
+        emitted.Registered().Count(d => d.ServiceType == emitted.Type("Svc")).Should().Be(1);
     }
 
     [Fact]
@@ -263,7 +263,7 @@ public class ServiceRegistrationsRobustnessTests
 
         run.Of("REGISTER003").Should().ContainSingle().Which.GetMessage().Should().Contain(accessibility);
         run.Errors.Should().OnlyContain(d => d.Id == "REGISTER003", run.ErrorText);
-        run.AllSources.Should().Contain(".AddScoped<global::Demo.Other>()");
+        run.AllSources.Should().Contain(".AddScoped<global::Demo.Other>(services);");
     }
 
     [Fact]
@@ -336,7 +336,7 @@ public class ServiceRegistrationsRobustnessTests
             """);
 
         run.Errors.Should().BeEmpty(run.ErrorText);
-        run.AllSources.Should().Contain(".AddScoped<global::Demo.Outer.Svc>()");
+        run.AllSources.Should().Contain(".AddScoped<global::Demo.Outer.Svc>(services);");
     }
 
     #endregion
@@ -364,9 +364,9 @@ public class ServiceRegistrationsRobustnessTests
             """);
 
         run.Errors.Should().BeEmpty(run.ErrorText);
-        run.AllSources.Should().Contain(".AddScoped<global::Demo.IRepo<T>, global::Demo.Repo<T>>()");
+        run.AllSources.Should().Contain(".AddScoped<global::Demo.IRepo<T>, global::Demo.Repo<T>>(services);");
         run.AllSources.Should().NotContain("TItem");
-        run.AllSources.Should().Contain(".AddScoped<global::Demo.ICache<T>, global::Demo.Cache<T>>()");
+        run.AllSources.Should().Contain(".AddScoped<global::Demo.ICache<T>, global::Demo.Cache<T>>(services);");
     }
 
     [Fact]
@@ -386,7 +386,7 @@ public class ServiceRegistrationsRobustnessTests
             """);
 
         run.Errors.Should().BeEmpty(run.ErrorText);
-        run.AllSources.Should().Contain(".AddScoped<global::Demo.ICache<TEntity>, global::Demo.Cache<TEntity>>()");
+        run.AllSources.Should().Contain(".AddScoped<global::Demo.ICache<TEntity>, global::Demo.Cache<TEntity>>(services);");
         run.AllSources.Should().NotContain("_Cache", "one constraint signature needs one method, not a suffixed second one");
     }
 
@@ -404,7 +404,7 @@ public class ServiceRegistrationsRobustnessTests
             """);
 
         run.Errors.Should().BeEmpty(run.ErrorText);
-        run.AllSources.Should().Contain(".AddScoped<global::Demo.IMap<TKey, TValue>, global::Demo.Map<TValue, TKey>>()");
+        run.AllSources.Should().Contain(".AddScoped<global::Demo.IMap<TKey, TValue>, global::Demo.Map<TValue, TKey>>(services);");
     }
 
     [Fact]
@@ -420,7 +420,7 @@ public class ServiceRegistrationsRobustnessTests
             """);
 
         run.Errors.Should().BeEmpty(run.ErrorText);
-        run.AllSources.Should().Contain(".AddScoped<global::Demo.IMap<string, TValue>, global::Demo.StringMap<TValue>>()");
+        run.AllSources.Should().Contain(".AddScoped<global::Demo.IMap<string, TValue>, global::Demo.StringMap<TValue>>(services);");
     }
 
     [Fact]
@@ -435,8 +435,10 @@ public class ServiceRegistrationsRobustnessTests
             public class PersonRepository : IRepository<string> { }
             """);
 
-        run.Errors.Should().BeEmpty(run.ErrorText);
-        run.AllSources.Should().Contain(".AddScoped<global::Demo.IRepository<string>, global::Demo.PersonRepository>()");
+        var emitted = new EmittedRegistrations(run);
+        var closed = emitted.Type("IRepository`1").MakeGenericType(typeof(string));
+        emitted.Registered().Should().ContainSingle(d => d.ServiceType == closed)
+            .Which.ImplementationType.Should().Be(emitted.Type("PersonRepository"));
     }
 
     [Fact]
@@ -455,8 +457,8 @@ public class ServiceRegistrationsRobustnessTests
             """);
 
         run.Errors.Should().BeEmpty(run.ErrorText);
-        run.AllSources.Should().Contain(".AddScoped<global::Demo.Box<T>>()");
-        run.AllSources.Should().Contain(".AddScoped<global::Demo.IGreeter, global::Demo.Greeter<T>>()");
+        run.AllSources.Should().Contain(".AddScoped<global::Demo.Box<T>>(services);");
+        run.AllSources.Should().Contain(".AddScoped<global::Demo.IGreeter, global::Demo.Greeter<T>>(services);");
     }
 
     /// <summary>P10: a mapping the generated method cannot express is a diagnostic, not broken code.</summary>

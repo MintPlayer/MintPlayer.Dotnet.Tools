@@ -26,6 +26,13 @@ OPTIONS005   | MintPlayer.SourceGenerators.Config | Error    | Conflicting with 
 REGISTER003  | MintPlayer.SourceGenerators | Error    | [Register] type is not accessible from the generated registration method
 REGISTER004  | MintPlayer.SourceGenerators | Error    | [Register] lifetime is not a defined ServiceLifetime
 REGISTER005  | MintPlayer.SourceGenerators | Error    | [Register] service type cannot be expressed in the generated registration
+REGISTER006  | MintPlayer.SourceGenerators | Error    | TryAddEnumerable needs a service type other than the class
+REGISTER007  | MintPlayer.SourceGenerators | Error    | A self-registration cannot be a forward
+REGISTER008  | MintPlayer.SourceGenerators | Warning  | A forward needs a self-registration of its class in the same generated method
+REGISTER009  | MintPlayer.SourceGenerators | Error    | A forward must have its target's lifetime
+REGISTER010  | MintPlayer.SourceGenerators | Error    | Registration mode is not valid
+REGISTER011  | MintPlayer.SourceGenerators | Warning  | A factory for a TryAddEnumerable registration must return the class
+REGISTER012  | MintPlayer.SourceGenerators | Warning  | This TryAdd never takes effect
 
 ### Removed Rules
 

@@ -28,6 +28,18 @@ versioning:
 #       packages: [Acme.Core, Acme.Core.*]
 #   packages:
 #     Acme.Generators: { anchor: free }   # free, or the framework package whose major it follows
+  # Each source generator ships at the same version as its Attributes package (#225, D12). Members are named
+  # explicitly: MintPlayer.SourceGenerators.* would also catch the TestHarness, which has its own version line.
+  # MintPlayer.SourceGenerators.Tools and MintPlayer.ValueComparers.NewtonsoftJson stay independent.
+  groups:
+    - name: source-generators
+      packages: [MintPlayer.SourceGenerators, MintPlayer.SourceGenerators.Attributes]
+    - name: cli-generator
+      packages: [MintPlayer.CliGenerator, MintPlayer.CliGenerator.Attributes]
+    - name: mapper
+      packages: [MintPlayer.Mapper, MintPlayer.Mapper.Attributes]
+    - name: value-comparer-generator
+      packages: [MintPlayer.ValueComparerGenerator, MintPlayer.ValueComparerGenerator.Attributes]
   packages:
     # Octokit.GraphQL has never shipped stable, so `prerelease: upstream` would label this package beta (#211).
     # It has always shipped stable regardless (8.0.0-10.0.0); NuGet's NU5104 warning is expected.

@@ -10,8 +10,6 @@
 
 #nullable enable
 
-using Microsoft.Extensions.DependencyInjection;
-
 namespace Demo
 {
     /// <summary>Extension methods that register this project's <c>[Register]</c> services.</summary>
@@ -20,9 +18,9 @@ namespace Demo
         /// <summary>Registers the services marked with <c>[Register]</c> for this method, and returns the service collection.</summary>
         public static global::Microsoft.Extensions.DependencyInjection.IServiceCollection AddTestInput(this global::Microsoft.Extensions.DependencyInjection.IServiceCollection services)
         {
-            return services
-                .AddScoped<global::Demo.IGreeter, global::Demo.Greeter>()
-                .AddSingleton<global::Demo.IClock, global::Demo.Clock>();
+            global::Microsoft.Extensions.DependencyInjection.ServiceCollectionServiceExtensions.AddScoped<global::Demo.IGreeter, global::Demo.Greeter>(services);
+            global::Microsoft.Extensions.DependencyInjection.ServiceCollectionServiceExtensions.AddSingleton<global::Demo.IClock, global::Demo.Clock>(services);
+            return services;
         }
     }
 }

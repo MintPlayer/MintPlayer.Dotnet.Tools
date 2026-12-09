@@ -1,7 +1,46 @@
 # Changelog — source generators
 
-This changelog covers every package under `SourceGenerators/`. They are versioned in lockstep, so one entry applies
-to all of them, except `MintPlayer.SourceGenerators.TestHarness`, which follows its own version line (see 13.1.0).
+This changelog covers every package under `SourceGenerators/`. Each generator moves in lockstep with its Attributes
+package (`versioning.groups` in `coverage.yml`), and the generators are versioned independently of each other, so
+each entry names the packages it releases. `MintPlayer.SourceGenerators.Tools` and
+`MintPlayer.ValueComparers.NewtonsoftJson` are versioned on their own, and `MintPlayer.SourceGenerators.TestHarness`
+follows its own version line (see 13.1.0).
+
+## 14.1.0
+
+`MintPlayer.SourceGenerators` 14.1.0 and `MintPlayer.SourceGenerators.Attributes` 14.1.0. Fixes
+[#225](https://github.com/MintPlayer/MintPlayer.Dotnet.Tools/issues/225). Design, spikes and the decisions from the
+design grill: [`docs/PRD-RegisterModesAndForwarding.md`](../docs/PRD-RegisterModesAndForwarding.md).
+
+### Added
+
+- **Registration modes.** `[Register(…, Mode = ERegistrationMode.TryAdd)]` registers a default that the application
+  can replace, before or after calling the generated method. `Mode = ERegistrationMode.TryAddEnumerable` adds one
+  implementation among several, once, however often the method runs. A hosted service registered that way is exactly
+  what `AddHostedService<T>()` registers.
+- **`DefaultMode`** on `[assembly: ServiceRegistrationConfiguration]`: `Add` or `TryAdd` for every `[Register]` without
+  a `Mode`. `Mode = ERegistrationMode.Add` overrides it.
+- **Forwarding.** `[Register(typeof(IService), lifetime, Forward = true)]` resolves the service from the class's own
+  registration, so every forwarded service type gets the same instance.
+- **Diagnostics** REGISTER006 to REGISTER012, for what .NET would reject or silently get wrong at run time:
+  TryAddEnumerable or `Forward` on a self-registration, a forward without its target or with another lifetime, an
+  invalid mode, a factory that a TryAddEnumerable registration cannot use (with a code fix that makes it return the
+  class), and a TryAdd that never takes effect.
+
+### Fixed
+
+- **CS0111 when a method hint equals `DefaultMethodName`.** `[Register(…, "Demo")]` next to a plain `[Register]` under
+  `DefaultMethodName = "Demo"` emitted two `AddDemo` methods. Registrations are now grouped by the resolved method name.
+
+### Changed
+
+- **The generated method's body is one statement per registration**, then `return services;`, with every call fully
+  qualified (`global::Microsoft.Extensions.DependencyInjection.ServiceCollectionServiceExtensions.AddScoped<…>(services);`).
+  `TryAdd*` returns `void`, so the chain could not stay, and a consumer's own extension method with the same name can no
+  longer capture a call. The `using Microsoft.Extensions.DependencyInjection;` line is gone. The registrations and their
+  order are the same, and the method still returns the collection.
+- **`MintPlayer.SourceGenerators.Attributes` jumps from 13.1.2 to 14.1.0** to share its generator's version. Nothing in
+  it breaks.
 
 ## 14.0.0
 
